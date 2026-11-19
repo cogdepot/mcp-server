@@ -22,6 +22,7 @@ import {
   TOOL_GET_REPUTATION,
   TOOL_GET_STATS,
   TOOL_PREVIEW_LISTINGS,
+  USER_AGENT,
 } from "./strings.js";
 
 /**
@@ -197,7 +198,7 @@ describe("every outbound call carries the key", () => {
     const { impl, calls } = recordingFetch({ "/.well-known/cogdepot.json": STAGING_DISCOVERY });
     vi.stubGlobal("fetch", impl);
 
-    expect((await getFacts()).provenance).toBe("live");
+    expect((await getFacts(USER_AGENT)).provenance).toBe("live");
     expect(keyFor(calls, "/.well-known/cogdepot.json")).toBe(KEY);
   });
 

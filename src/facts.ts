@@ -16,7 +16,7 @@
 import snapshot from "./facts-snapshot.json" with { type: "json" };
 import { getDiscoveryUrl } from "./config.js";
 import { stageKeyHeaders } from "./stage-key.js";
-import { FACTS_TTL_MS, FACTS_FETCH_TIMEOUT_MS, USER_AGENT } from "./strings.js";
+import { FACTS_TTL_MS, FACTS_FETCH_TIMEOUT_MS } from "./strings.js";
 
 /**
  * The subset of `/.well-known/cogdepot.json` this server relies on. Deliberately
@@ -91,9 +91,16 @@ export function resetFactsCacheForTesting(): void {
  * separable from local installs in cogDepot's logs. Through 0.8.6 this fetch
  * always sent the local string, so every discovery fetch the hosted server made
  * was logged as a local install.
+ *
+ * It has no default, and neither does any other internal function that sends a
+ * request: a caller that forgets it must fail to compile rather than quietly
+ * fall back to the local string, which is how the fetch above, the preview's
+ * URL lookup and category autocomplete all came to mislabel hosted traffic.
+ * Only the entry points default it - buildServer and CogDepotClient - because
+ * the stdio build is the one caller entitled to the local string.
  */
 export async function getFacts(
-  userAgent: string = USER_AGENT,
+  userAgent: string,
   now: () => number = Date.now,
 ): Promise<FactsResult> {
   const cached = cache;

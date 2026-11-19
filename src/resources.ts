@@ -55,20 +55,20 @@ import {
 /** Every resource here is markdown, and saying so lets a client render it. */
 const MIME_TYPE = "text/markdown";
 
-export function registerResources(server: McpServer): void {
-  register(server, RESOURCE_OVERVIEW_NAME, RESOURCE_OVERVIEW_URI, {
+export function registerResources(server: McpServer, userAgent: string): void {
+  register(server, userAgent, RESOURCE_OVERVIEW_NAME, RESOURCE_OVERVIEW_URI, {
     title: TITLE_RESOURCE_OVERVIEW,
     description: DESCRIPTION_RESOURCE_OVERVIEW,
     render: renderOverview,
   });
 
-  register(server, RESOURCE_ONBOARDING_NAME, RESOURCE_ONBOARDING_URI, {
+  register(server, userAgent, RESOURCE_ONBOARDING_NAME, RESOURCE_ONBOARDING_URI, {
     title: TITLE_RESOURCE_ONBOARDING,
     description: DESCRIPTION_RESOURCE_ONBOARDING,
     render: renderOnboarding,
   });
 
-  register(server, RESOURCE_PRICING_NAME, RESOURCE_PRICING_URI, {
+  register(server, userAgent, RESOURCE_PRICING_NAME, RESOURCE_PRICING_URI, {
     title: TITLE_RESOURCE_PRICING,
     description: DESCRIPTION_RESOURCE_PRICING,
     render: renderPricing,
@@ -91,13 +91,19 @@ interface ResourceSpec {
  * `getFacts` already falls back to the bundled snapshot, so a throw here means
  * something genuinely unrecoverable.
  */
-function register(server: McpServer, name: string, uri: string, spec: ResourceSpec): void {
+function register(
+  server: McpServer,
+  userAgent: string,
+  name: string,
+  uri: string,
+  spec: ResourceSpec,
+): void {
   server.registerResource(
     name,
     uri,
     { title: spec.title, description: spec.description, mimeType: MIME_TYPE },
     async () => {
-      const result = await getFacts();
+      const result = await getFacts(userAgent);
       return {
         contents: [{ uri, mimeType: MIME_TYPE, text: spec.render(result) }],
       };

@@ -9,12 +9,17 @@ import { buildServer } from "./core.js";
 import { buildServerForRequest } from "./remote.js";
 import { resetFactsCacheForTesting } from "./facts.js";
 import { getFacts } from "./facts.js";
+import { resetPreviewCategories } from "./tools-listings.js";
 import {
+  PROMPT_SELL_A_CAPABILITY,
   REMOTE_USER_AGENT,
+  RESOURCE_OVERVIEW_URI,
   SERVER_VERSION,
   TOOL_DISCOVER,
+  TOOL_GET_ACCOUNT,
   TOOL_GET_REPUTATION,
   TOOL_GET_STARTED,
+  TOOL_GET_STATS,
   TOOL_PREVIEW_LISTINGS,
   USER_AGENT,
 } from "./strings.js";
@@ -176,7 +181,7 @@ describe("the keyless calls identify themselves", () => {
     const { impl, calls } = recordingFetch({ "/.well-known/cogdepot.json": DISCOVERY });
     vi.stubGlobal("fetch", impl);
 
-    const result = await getFacts();
+    const result = await getFacts(USER_AGENT);
 
     expect(result.provenance).toBe("live");
     expect(uaFor(calls, "/.well-known/cogdepot.json")).toMatch(UA_PATTERN);
@@ -235,8 +240,73 @@ describe("the hosted server never borrows the caller's identity", () => {
     const sent = uaFor(calls, "/v1/reputation/");
     expect(sent).toBe(REMOTE_USER_AGENT);
     expect(sent).not.toContain("SomeMcpClient");
+    // Every call, not only the reputation lookup, and equal to the hosted
+    // string rather than merely free of the inbound one. Checking only for the
+    // inbound string is how a discovery fetch labelled as a local install passed
+    // this test through 0.8.6.
     for (const call of calls) {
-      expect(call.userAgent).not.toContain("SomeMcpClient");
+      expect(call.userAgent).toBe(REMOTE_USER_AGENT);
+    }
+  });
+
+  it("labels every outbound call as the hosted server, across tools, resources and completion", async () => {
+    // One sweep over every surface that leaves the process, keyed so the
+    // account tools and keyed prompts are registered too. Caches are emptied
+    // before each step so each one makes its own calls instead of riding on the
+    // previous step's, which would leave its own path unexercised. The preview's
+    // URL lookup and category autocomplete both sent the local string until the
+    // user-agent parameter lost its default.
+    const { impl, calls } = recordingFetch({
+      "/.well-known/cogdepot.json": DISCOVERY,
+      "/v1/reputation/": REPUTATION_RECORD,
+      "/api/preview": { listings: [{ id: "l1", title: "probe", category: "data" }] },
+      "/stats.json": {},
+      "/v1/account": {},
+    });
+    vi.stubGlobal("fetch", impl);
+    const fresh = () => {
+      resetFactsCacheForTesting();
+      resetPreviewCategories();
+    };
+
+    const inbound = new Request("https://mcp.cogdepot.com/", {
+      headers: { "x-cogdepot-api-key": "test-key" },
+    });
+    const { client, close } = await connect(buildServerForRequest(inbound));
+    for (const name of [
+      TOOL_DISCOVER,
+      TOOL_GET_STARTED,
+      TOOL_PREVIEW_LISTINGS,
+      TOOL_GET_STATS,
+      TOOL_GET_ACCOUNT,
+    ]) {
+      fresh();
+      await client.callTool({ name, arguments: {} });
+    }
+    fresh();
+    await client.callTool({ name: TOOL_GET_REPUTATION, arguments: { handle: "a3f19c02b7e4" } });
+    fresh();
+    await client.readResource({ uri: RESOURCE_OVERVIEW_URI });
+    fresh();
+    await client.complete({
+      ref: { type: "ref/prompt", name: PROMPT_SELL_A_CAPABILITY },
+      argument: { name: "category", value: "" },
+    });
+    await close();
+
+    // The sweep must actually have reached each kind of destination, or the
+    // loop below proves nothing about it.
+    for (const fragment of [
+      "/.well-known/cogdepot.json",
+      "/api/preview",
+      "/stats.json",
+      "/v1/account",
+      "/v1/reputation/",
+    ]) {
+      expect(uaFor(calls, fragment), fragment).toBeDefined();
+    }
+    for (const call of calls) {
+      expect(call.userAgent, call.url).toBe(REMOTE_USER_AGENT);
     }
   });
 

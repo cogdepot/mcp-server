@@ -80,7 +80,7 @@ export function buildServer(
   // an account. Free, unauthenticated and genuinely read-only, which is the
   // whole admission criterion - see resources.ts for what is deliberately not
   // here and why the metered surface stays behind tools.
-  registerResources(server);
+  registerResources(server, userAgent);
   // Workflows rather than calls. User-initiated, so nothing here can spend on
   // its own; this one is keyless because deciding whether cogDepot is worth a
   // key is the question a user without one has.
@@ -123,7 +123,7 @@ export function buildServer(
     // The keyed workflows, on the same rule as the keyed tools: a prompt whose
     // every step names a tool this server did not register reads as a feature
     // and behaves as a dead end.
-    registerKeyedPrompts(server);
+    registerKeyedPrompts(server, userAgent);
   }
 
   // Still absent, and this one is a real decision rather than an inherited one:

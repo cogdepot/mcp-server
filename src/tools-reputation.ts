@@ -37,7 +37,6 @@ import {
   REQUEST_TIMEOUT_MS,
   TITLE_GET_REPUTATION,
   TOOL_GET_REPUTATION,
-  USER_AGENT,
 } from "./strings.js";
 import { toolError, toolText } from "./tool-result.js";
 
@@ -140,7 +139,7 @@ function renderReputation(handle: string, body: Record<string, unknown>): string
  */
 async function fetchReputation(
   handle: string,
-  userAgent: string = USER_AGENT,
+  userAgent: string,
 ): Promise<Record<string, unknown>> {
   const url = `${getApiBaseUrl()}/v1/reputation/${encodeURIComponent(handle)}`;
 
@@ -207,7 +206,7 @@ async function fetchReputation(
  * a credit. The hints drive host auto-permissions, so the distinction is load
  * bearing rather than decorative.
  */
-export function registerReputationTool(server: McpServer, userAgent: string = USER_AGENT): void {
+export function registerReputationTool(server: McpServer, userAgent: string): void {
   server.registerTool(
     TOOL_GET_REPUTATION,
     {

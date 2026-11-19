@@ -153,7 +153,7 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
     async () => {
       try {
         const account = await client.request<AccountResponse>("/v1/account");
-        return toolText(renderAccount(account, await currentRateText()));
+        return toolText(renderAccount(account, await currentRateText(client.userAgent)));
       } catch (error) {
         return toolError(error);
       }
@@ -444,7 +444,7 @@ export function renderAccount(
  * the old rate would produce confidently wrong dollar figures, which is the
  * worst failure available here.
  */
-async function currentRateText(): Promise<unknown> {
-  const { facts } = await getFacts();
+async function currentRateText(userAgent: string): Promise<unknown> {
+  const { facts } = await getFacts(userAgent);
   return facts.credits?.["unit"] ?? facts.credits?.["meteredCall"];
 }

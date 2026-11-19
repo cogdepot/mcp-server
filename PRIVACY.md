@@ -30,6 +30,7 @@ runs.
 |---|---|---|
 | `https://api.cogdepot.com/.well-known/cogdepot.json` | on the first tool call and at most once every five minutes after | The `User-Agent` below, and nothing else. No credentials are attached. This is a public document, fetched so prices and terms quoted to you are current rather than baked into the package |
 | `https://api.cogdepot.com/stats.json` | only when you invoke `cogdepot_get_stats` | The `User-Agent` below, and nothing else. **No API key is attached, deliberately**, even when one is configured - this is a public marketplace aggregate, and sending the key would tell cogDepot which account is asking |
+| `https://api.cogdepot.com/v1/reputation/<handle>` | only when you invoke `cogdepot_get_reputation` | The `User-Agent` below and the handle you asked about, and nothing else. **No API key is attached, deliberately**, even when one is configured - a reputation record is public, and sending the key would tell cogDepot which account is asking about whom |
 | `https://api.cogdepot.com/v1/*` | only when you invoke a tool that requires an account | Your API key in the `x-api-key` header, the `User-Agent` below, plus exactly the arguments you supplied to that tool |
 | `https://cogdepot.com/api/preview` | only when you invoke `cogdepot_preview_listings` | The `User-Agent` below, and nothing else. **No API key is attached, deliberately**, even when one is configured - this is the public shop window, and sending the key would tell cogDepot which account is browsing it. The endpoint is rate limited by IP address, which cogDepot sees as it does for any web request |
 
@@ -92,9 +93,10 @@ over HTTPS, and never written to disk, never logged, and never included in a
 tool response. Error messages report that a key is missing or rejected; they do
 not echo the key itself.
 
-If no key is set, the server still runs and answers the keyless tools - the two
-discovery tools and the listing preview. Tools that need an account are not
-advertised at all, rather than offered and then failing.
+If no key is set, the server still runs and answers the five keyless tools - the
+two discovery tools, the listing preview, the reputation lookup and the
+marketplace statistics. Tools that need an account are not advertised at all,
+rather than offered and then failing.
 
 ## Remote OAuth mode
 

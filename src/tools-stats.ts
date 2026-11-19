@@ -42,7 +42,6 @@ import {
   REQUEST_TIMEOUT_MS,
   TITLE_GET_STATS,
   TOOL_GET_STATS,
-  USER_AGENT,
 } from "./strings.js";
 import { toolError, toolText } from "./tool-result.js";
 
@@ -184,7 +183,7 @@ export function renderStats(raw: Record<string, unknown>, now: number = Date.now
  * Fetches the public aggregate. No account credential is attached, by design;
  * a gated non-production API still gets its stage key.
  */
-async function fetchStats(userAgent: string = USER_AGENT): Promise<Record<string, unknown>> {
+async function fetchStats(userAgent: string): Promise<Record<string, unknown>> {
   const url = `${getApiBaseUrl()}/stats.json`;
 
   let response: Response;
@@ -232,7 +231,7 @@ async function fetchStats(userAgent: string = USER_AGENT): Promise<Record<string
  * document that settles nothing and debits nothing, on the same footing as the
  * preview and the reputation lookup.
  */
-export function registerStatsTool(server: McpServer, userAgent: string = USER_AGENT): void {
+export function registerStatsTool(server: McpServer, userAgent: string): void {
   server.registerTool(
     TOOL_GET_STATS,
     {

@@ -119,6 +119,15 @@ export class CogDepotClient {
   }
 
   /**
+   * The identity this client sends, for a tool that makes a call of its own
+   * beside this client's (the discovery document behind a rate check) and must
+   * label it the same way.
+   */
+  get userAgent(): string {
+    return this.#userAgent;
+  }
+
+  /**
    * Performs a request and returns the parsed body.
    *
    * `204 No Content` returns `undefined` - the profile writes answer that way,
