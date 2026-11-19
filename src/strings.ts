@@ -96,7 +96,7 @@ export const STAGE_KEY_PLACEHOLDER = "PLACEHOLDER_HASH_PREFIX";
  * a person with curl reads this.
  */
 export const REMOTE_SIGN_IN_REQUIRED =
-  "This server requires sign-in. Connect with OAuth (authentication: always required) and retry with the access token.";
+  'This server requires sign-in. Connect with OAuth set to sign in up front (claude.ai: "Sign in now") and retry with the access token.';
 
 /**
  * The RFC 9728 protected-resource-metadata path.

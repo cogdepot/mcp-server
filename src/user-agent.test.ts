@@ -12,7 +12,9 @@ import { getFacts } from "./facts.js";
 import {
   REMOTE_USER_AGENT,
   SERVER_VERSION,
+  TOOL_DISCOVER,
   TOOL_GET_REPUTATION,
+  TOOL_GET_STARTED,
   TOOL_PREVIEW_LISTINGS,
   USER_AGENT,
 } from "./strings.js";
@@ -145,6 +147,28 @@ describe("the authenticated client identifies itself", () => {
     expect(calls[0]?.userAgent).toMatch(UA_PATTERN);
     expect(calls[0]?.userAgent).toBe(REMOTE_USER_AGENT);
   });
+
+  it("carries the remote user-agent onto the top-up lookup a 402 triggers", async () => {
+    // The top-up pointer comes from the discovery document, fetched through the
+    // shared facts cache rather than through this client's own fetch. It must
+    // still wear the client's user-agent, not the local default.
+    const { impl: discoveryFetch, calls } = recordingFetch({
+      "/.well-known/cogdepot.json": DISCOVERY,
+    });
+    vi.stubGlobal("fetch", discoveryFetch);
+    const api = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ reason: "insufficient_funds_self", creditsRemaining: 0, creditsRequired: 200 }),
+          { status: 402, headers: { "content-type": "application/json" } },
+        ),
+    );
+    const client = new CogDepotClient("key", "https://api.cogdepot.com", api, REMOTE_USER_AGENT);
+
+    await expect(client.request("/v1/listings", { method: "POST", body: {} })).rejects.toThrow();
+
+    expect(uaFor(calls, "/.well-known/cogdepot.json")).toBe(REMOTE_USER_AGENT);
+  });
 });
 
 describe("the keyless calls identify themselves", () => {
@@ -213,6 +237,31 @@ describe("the hosted server never borrows the caller's identity", () => {
     expect(sent).not.toContain("SomeMcpClient");
     for (const call of calls) {
       expect(call.userAgent).not.toContain("SomeMcpClient");
+    }
+  });
+
+  it("labels its discovery-document fetch as the hosted server", async () => {
+    // discover and get_started read the discovery document through getFacts,
+    // which sent the local string whatever the entrypoint until it took the
+    // caller's user-agent. The hosted server's fetch then appeared in cogDepot's
+    // logs as a local install, the misattribution this file exists to prevent.
+    const { impl, calls } = recordingFetch({ "/.well-known/cogdepot.json": DISCOVERY });
+    vi.stubGlobal("fetch", impl);
+
+    const { client, close } = await connect(
+      buildServerForRequest(new Request("https://mcp.cogdepot.com/")),
+    );
+    await client.callTool({ name: TOOL_DISCOVER, arguments: {} });
+    // Empty the cache so the second tool fetches for itself instead of reusing
+    // the first one's result, which would leave its own path untested.
+    resetFactsCacheForTesting();
+    await client.callTool({ name: TOOL_GET_STARTED, arguments: {} });
+    await close();
+
+    const discovery = calls.filter((call) => call.url.includes("/.well-known/cogdepot.json"));
+    expect(discovery).toHaveLength(2);
+    for (const call of discovery) {
+      expect(call.userAgent).toBe(REMOTE_USER_AGENT);
     }
   });
 });

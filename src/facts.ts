@@ -85,8 +85,17 @@ export function resetFactsCacheForTesting(): void {
  * experience, not a failed tool call - the snapshot still answers "what is
  * cogDepot and how do I get an account", which is the whole point of the free
  * tools working with zero configuration.
+ *
+ * `userAgent` is the caller's, not a module constant, for the reason
+ * CogDepotClient takes one: the hosted server shares this code and must be
+ * separable from local installs in cogDepot's logs. Through 0.8.6 this fetch
+ * always sent the local string, so every discovery fetch the hosted server made
+ * was logged as a local install.
  */
-export async function getFacts(now: () => number = Date.now): Promise<FactsResult> {
+export async function getFacts(
+  userAgent: string = USER_AGENT,
+  now: () => number = Date.now,
+): Promise<FactsResult> {
   const cached = cache;
   if (cached && now() - cached.fetchedAtMs < FACTS_TTL_MS) {
     return { facts: cached.facts, provenance: "cached" };
@@ -96,7 +105,7 @@ export async function getFacts(now: () => number = Date.now): Promise<FactsResul
     // Share one round trip between concurrent callers, and clear the slot in a
     // finally so a failed fetch cannot pin every later caller to the same
     // rejection.
-    inFlight ??= fetchFacts().finally(() => {
+    inFlight ??= fetchFacts(userAgent).finally(() => {
       inFlight = undefined;
     });
     const facts = await inFlight;
@@ -120,12 +129,12 @@ export async function getFacts(now: () => number = Date.now): Promise<FactsResul
 }
 
 /** Fetches and validates the discovery document. Throws on any failure. */
-async function fetchFacts(): Promise<CogDepotFacts> {
+async function fetchFacts(userAgent: string): Promise<CogDepotFacts> {
   const response = await fetch(getDiscoveryUrl(), {
     signal: AbortSignal.timeout(FACTS_FETCH_TIMEOUT_MS),
     headers: {
       accept: "application/json",
-      "user-agent": USER_AGENT,
+      "user-agent": userAgent,
       ...stageKeyHeaders(getDiscoveryUrl()),
     },
   });

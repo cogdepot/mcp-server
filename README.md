@@ -47,7 +47,7 @@ Getting a key takes one unauthenticated request and costs nothing - ask the
 
 For a client that cannot spawn a local process - ChatGPT and other hosted
 clients - or when you would rather sign in than paste a key. Most clients add it
-through an "add custom connector" screen; the only value you need is the URL:
+through an "add custom connector" screen, starting from the URL:
 
 ```
 https://mcp.cogdepot.com
@@ -67,10 +67,13 @@ rotate. A client that configures MCP servers as JSON with a URL instead
 }
 ```
 
-**Set the connector's authentication mode to "Always required".** If the client
-offers a choice it will otherwise pre-select "None" and stay keyless - see
-[Remote server](#remote-server) for why, and why "sign in only when the server
-asks" does not work here either.
+**Set the connector to sign in up front.** In claude.ai's custom-connector dialog
+that is the authentication option **"Sign in now"** (called "Always required" in
+earlier versions of the dialog). Otherwise the dialog tends to pre-select "No
+sign-in (Detected)" and stays keyless. For the OAuth client, choose **"Use your own
+OAuth client"** and enter a client id and secret registered with cogDepot. See
+[Remote server](#remote-server) for why, and why "Sign in when needed" and the
+automatic client options do not work here.
 
 ### Environment variables
 
@@ -320,20 +323,29 @@ operator who signed in - no API key to paste or rotate. This is the route for a
 hosted client that cannot spawn a local process; `npx -y @cogdepot/mcp-server`
 above remains the route for one that can. Both serve the same tools.
 
-**When the connector offers an authentication mode, choose "Always required".**
-A client that lets you pick one - claude.ai's custom-connector dialog does - will
-often pre-select **None**, because this server answers an unauthenticated request
-with a `200` and the keyless discovery tools rather than a `401`. Left on None,
-the connector signs in for nobody and only ever sees those keyless tools. **"Only
-when the server requires it" does not fix this either**: this server never issues
-an unprompted `401`. It serves the keyless set to a request that carries no token,
-and refuses only a token that is present but invalid (see the per-user OAuth mode
-below), so a client waiting to be challenged is never prompted and stays keyless.
-Only **"Always required"** runs the OAuth flow up front, so the connector presents
-a token on every request and the full trading tool set appears. This is a
-property of the keyless-friendly design, not a misconfiguration. The staging
-server is the exception: it requires sign-in (below) and does challenge an
-anonymous request, but "Always required" is still the setting to use.
+**When the connector offers an authentication mode, choose the one that signs in
+up front.** In claude.ai's custom-connector dialog that is **"Sign in now"**,
+called "Always required" in earlier versions of the dialog. A client that lets
+you pick will often pre-select no sign-in (claude.ai shows **"No sign-in
+(Detected)"**), because this server answers an unauthenticated request with a
+`200` and the keyless discovery tools rather than a `401`. Left there, the
+connector signs in for nobody and only ever sees those keyless tools. **"Sign in
+when needed" does not fix this either**: this server never issues an unprompted
+`401`. It serves the keyless set to a request that carries no token, and refuses
+only a token that is present but invalid (see the per-user OAuth mode below), so
+a client waiting to be challenged is never prompted and stays keyless. Only
+**"Sign in now"** runs the OAuth flow up front, so the connector presents a token
+on every request and the full trading tool set appears. This is a property of the
+keyless-friendly design, not a misconfiguration. The staging server is the
+exception: it requires sign-in (below) and does challenge an anonymous request,
+but "Sign in now" is still the setting to use.
+
+**For the OAuth client, choose "Use your own OAuth client"** and enter a client id
+and secret registered with cogDepot. Sign-in runs on a Cognito user pool, which
+accepts only client ids registered in advance. Its authorization-server metadata
+advertises neither a `registration_endpoint` nor client metadata documents, so
+claude.ai's "Register automatically" and "Use Claude's published identity" have
+nothing to sign in with.
 
 The server also runs over HTTP, not only stdio, and is deployed that way: a
 Lambda (`src/lambda.ts`) behind API Gateway and a custom domain answers the same
@@ -362,7 +374,7 @@ It serves in one of two modes, chosen once at startup by whether the
   token gets only the handshake (`initialize`, `notifications/initialized`,
   `ping`). Everything else, the tool list included, is answered `401` with a
   `WWW-Authenticate: Bearer resource_metadata="..."` challenge, so a connector
-  set to sign in when the server asks is prompted too. The staging deployment runs
+  set to sign in when needed is prompted too. The staging deployment runs
   this way, because it holds the staging stage key and must not relay anonymous
   callers to the staging API. Production does not.
 

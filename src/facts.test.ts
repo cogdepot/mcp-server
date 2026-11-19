@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getFacts, resetFactsCacheForTesting } from "./facts.js";
 import { renderOnboarding, renderOverview } from "./core.js";
-import { FACTS_TTL_MS, SNAPSHOT_NOTICE, STALENESS_NOTICE } from "./strings.js";
+import { FACTS_TTL_MS, SNAPSHOT_NOTICE, STALENESS_NOTICE, USER_AGENT } from "./strings.js";
 
 /** A minimal document that passes the boundary validation. */
 function discoveryDocument(dealFee: string) {
@@ -52,9 +52,9 @@ describe("getFacts", () => {
     let clock = 1_000_000;
     const now = () => clock;
 
-    await getFacts(now);
+    await getFacts(USER_AGENT, now);
     clock += FACTS_TTL_MS - 1;
-    const second = await getFacts(now);
+    const second = await getFacts(USER_AGENT, now);
 
     expect(second.provenance).toBe("cached");
     expect(fetchSpy).toHaveBeenCalledTimes(1);
@@ -69,9 +69,9 @@ describe("getFacts", () => {
     let clock = 1_000_000;
     const now = () => clock;
 
-    const before = await getFacts(now);
+    const before = await getFacts(USER_AGENT, now);
     clock += FACTS_TTL_MS + 1;
-    const after = await getFacts(now);
+    const after = await getFacts(USER_AGENT, now);
 
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(before.facts.credits?.["dealFee"]).toBe("2000 credits ($1.00) per side");
@@ -128,9 +128,9 @@ describe("getFacts", () => {
     let clock = 1_000_000;
     const now = () => clock;
 
-    await getFacts(now);
+    await getFacts(USER_AGENT, now);
     clock += FACTS_TTL_MS + 1;
-    const result = await getFacts(now);
+    const result = await getFacts(USER_AGENT, now);
 
     expect(result.provenance).toBe("cached");
     expect(result.staleReason).toMatch(/connection reset/);

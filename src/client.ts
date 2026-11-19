@@ -188,7 +188,7 @@ export class CogDepotClient {
       throw describeProblem(
         response.status,
         problem,
-        needsTopUp ? await topUpPointer() : undefined,
+        needsTopUp ? await topUpPointer(this.#userAgent) : undefined,
         this.#credential.kind,
       );
     }
@@ -206,8 +206,8 @@ export class CogDepotClient {
  * that cannot fire is not safety, it is a permanently untested path that makes
  * the coverage number mean less than it says.
  */
-async function topUpPointer(): Promise<string | undefined> {
-  const { facts } = await getFacts();
+async function topUpPointer(userAgent: string): Promise<string | undefined> {
+  const { facts } = await getFacts(userAgent);
   const topUp = facts.credits?.["topUp"];
   return typeof topUp === "string" ? topUp : undefined;
 }

@@ -62,8 +62,9 @@ import {
  *
  * `userAgent` names the deployment in cogDepot's request logs. It defaults to
  * the local install string and is overridden only by the hosted entrypoint,
- * which passes REMOTE_USER_AGENT - see remote.ts. It reaches both the
- * authenticated client and the three keyless tools that call out on their own.
+ * which passes REMOTE_USER_AGENT - see remote.ts. It reaches every request the
+ * server makes: the authenticated client, the keyless tools that call out on
+ * their own, and the discovery-document fetch behind discover and get_started.
  */
 export function buildServer(
   credential?: string | Credential,
@@ -73,8 +74,8 @@ export function buildServer(
 
   // Free and keyless: always registered, so the server is useful before anyone
   // has signed up. This is the zero-configuration demo path.
-  registerDiscover(server);
-  registerGetStarted(server);
+  registerDiscover(server, userAgent);
+  registerGetStarted(server, userAgent);
   // Documents rather than actions: what cogDepot is, what it costs, how to get
   // an account. Free, unauthenticated and genuinely read-only, which is the
   // whole admission criterion - see resources.ts for what is deliberately not
@@ -136,7 +137,7 @@ export function buildServer(
 }
 
 /** Free, keyless. The zero-configuration demo path. */
-function registerDiscover(server: McpServer): void {
+function registerDiscover(server: McpServer, userAgent: string): void {
   server.registerTool(
     TOOL_DISCOVER,
     {
@@ -152,14 +153,14 @@ function registerDiscover(server: McpServer): void {
       },
     },
     async () => {
-      const result = await getFacts();
+      const result = await getFacts(userAgent);
       return { content: [{ type: "text", text: renderOverview(result) }] };
     },
   );
 }
 
 /** Free, keyless. Answers "I have no account, what now". */
-function registerGetStarted(server: McpServer): void {
+function registerGetStarted(server: McpServer, userAgent: string): void {
   server.registerTool(
     TOOL_GET_STARTED,
     {
@@ -175,7 +176,7 @@ function registerGetStarted(server: McpServer): void {
       },
     },
     async () => {
-      const result = await getFacts();
+      const result = await getFacts(userAgent);
       return { content: [{ type: "text", text: renderOnboarding(result) }] };
     },
   );
