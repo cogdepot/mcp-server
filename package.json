@@ -47,7 +47,7 @@
     "verify:published": "node scripts/verify-published.mjs",
     "route-ready": "node scripts/route-ready.mjs",
     "route-ready:prod": "node scripts/route-ready.mjs prod",
-    "route-ready:staging": "node scripts/route-ready.mjs staging",
+    "route-ready:staging": "node scripts/with-keys.mjs staging route-ready",
     "verify:route": "npm run build && node scripts/verify-route.mjs",
     "verify:route:staging": "node scripts/with-keys.mjs staging verify:route",
     "smoke:prod": "node scripts/with-keys.mjs prod smoke",

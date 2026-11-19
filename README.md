@@ -584,14 +584,17 @@ does not exist and the runner refuses it, independently of the e2e script's own
 refusal; `verify:route` has no production form either, and refuses one twice over.
 
 `route-ready:prod` is the counterpart, and the one that gates a release. It is
-READ-ONLY on every environment and needs no key: it reads `/openapi.json` and
-reports whether that deployment accepts, echoes and reveals the declaration.
+READ-ONLY on every environment and needs no account key: it reads `/openapi.json`
+and reports whether that deployment accepts, echoes and reveals the declaration.
 Production needs it precisely because `verify:route` refuses production, which
 would otherwise leave the deployment the published package points at by default
 as the only one nothing checks. Run it through `with-keys.mjs prod route-ready`
 to add a live profile read, which tests the served response rather than the
-spec's description of itself. Exit 1 means not deployed; exit 2 means the check
-could not run, which is a different answer and never collapsed into the first.
+spec's description of itself. `route-ready:staging` always runs through
+`with-keys.mjs`, because staging's API answers `404` to any request without the
+stage key, `/openapi.json` included; it gets the profile read as well. Exit 1
+means not deployed; exit 2 means the check could not run, which is a different
+answer and never collapsed into the first.
 
 `verify:route:staging` writes a protocol binding and Agent Card URL to the account
 the key owns, reads them back from `/v1/account/profile`, asserts that omitting
