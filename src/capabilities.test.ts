@@ -272,7 +272,7 @@ describe("resources", () => {
       expect(result.contents[0]?.text).toBeTruthy();
       expect(seen.filter((u) => u.includes("/v1/feed"))).toEqual([]);
       expect(seen.filter((u) => u.includes("/v1/listings/"))).toEqual([]);
-      // /v1/account settles lapsed escrow holds on read, so it is a mutation and
+      // /v1/account settles lapsed deal-fee holds on read, so it is a mutation and
       // is excluded for a different reason than cost.
       expect(seen.filter((u) => u.includes("/v1/account"))).toEqual([]);
       await close();

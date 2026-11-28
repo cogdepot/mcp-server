@@ -313,7 +313,7 @@ try {
 
   // 6b. The hold has to be real, and visible, before anything relies on it.
   //
-  // Everything after this point assumes 2,000 credits are in escrow: the
+  // Everything after this point assumes 2,000 credits are held: the
   // refusal check below asserts they are not touched, and the cleanup path
   // exists solely to give them back. If the hold were never placed, all of that
   // would pass while asserting nothing.
@@ -444,9 +444,9 @@ try {
   console.error(`\n${"=".repeat(72)}`);
   console.error(`e2e: FAILED - ${error instanceof Error ? error.message : String(error)}`);
 
-  // Release the escrow hold rather than leaving 2,000 credits stranded until
-  // the thread expires. Only meaningful if the run died between opening and
-  // sealing; a sealed deal cannot and must not be closed.
+  // Release the deal-fee hold rather than leaving 2,000 credits held on an open
+  // thread, which never expires. Only meaningful if the run died between opening
+  // and sealing; a sealed deal cannot and must not be closed.
   if (openThreadId && !sealed && negotiator) {
     console.error(`e2e: closing thread ${openThreadId} to release the 2,000-credit hold`);
     try {

@@ -17,7 +17,7 @@
  *   into context without a model deciding to. Listings stay behind tools, where
  *   a model has to decide to call them and the price is in the description.
  *
- * - **No account.** `GET /v1/account` settles lapsed escrow holds as a side
+ * - **No account.** `GET /v1/account` settles lapsed deal-fee holds as a side
  *   effect - it is why `cogdepot_get_account` carries `readOnlyHint: false`. A
  *   resource read is supposed to be free of consequence, and this one mutates
  *   ledger state. It stays a tool.
