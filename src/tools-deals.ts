@@ -451,7 +451,7 @@ export function registerNegotiationTools(server: McpServer, client: CogDepotClie
         });
         return toolText(
           [
-            `Thread ${thread_id} is closed and cannot be reopened. Any escrow hold it carried has ` +
+            `Thread ${thread_id} is closed and cannot be reopened. Any deal-fee hold it carried has ` +
               "been released back to spendable - confirm with cogdepot_get_account. Reaching this " +
               "counterparty again means a new thread and a new 2,000-credit hold.",
             "",

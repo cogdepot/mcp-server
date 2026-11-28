@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { buildServer } from "./core.js";
+import { resetFactsCacheForTesting } from "./facts.js";
+import { TOOL_CLOSE_THREAD } from "./strings.js";
 import { renderAccount } from "./tools-account.js";
 
 /**
@@ -14,9 +16,10 @@ import { renderAccount } from "./tools-account.js";
  * written once below, as the pattern every refusal here is built from.
  *
  * What is checked is the listing a client reads (tools and prompts), the held
- * line of the account output, and the documents named below. The rest of the
- * text a tool returns when it is called is not. That held line's label also has
- * to appear in the end-to-end script, which finds the line by it.
+ * line of the account output, the text the close tool returns after a close, and
+ * the documents named below. The rest of the text a tool returns when it is
+ * called is not. That held line's label also has to appear in the end-to-end
+ * script, which finds the line by it.
  */
 
 const REFUSED_WORD = /escrow/i;
@@ -25,13 +28,19 @@ const SHIPPED_AND_PUBLISHED_FILES = ["README.md", "PRIVACY.md", "SECURITY.md", "
 
 type Listed = { tools: { name: string; description?: string }[]; prompts: unknown[] };
 
-/** What a client of an in-memory server sees from `listTools` and `listPrompts`. */
-async function listedBy(credential?: string): Promise<Listed> {
+/** A client connected in memory to a server built with `credential`. */
+async function connectedClient(credential?: string) {
   const { Client } = await import("@modelcontextprotocol/client");
   const { InMemoryTransport } = await import("@modelcontextprotocol/server");
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "vocabulary", version: "0.0.0" });
   await Promise.all([buildServer(credential).connect(serverTransport), client.connect(clientTransport)]);
+  return client;
+}
+
+/** What a client of an in-memory server sees from `listTools` and `listPrompts`. */
+async function listedBy(credential?: string): Promise<Listed> {
+  const client = await connectedClient(credential);
   const { tools } = await client.listTools();
   const { prompts } = await client.listPrompts();
   await client.close();
@@ -99,6 +108,36 @@ describe("the fee holds keep the README's names", () => {
 
     it("is the label the end-to-end script looks for, which skips its hold check silently when they differ", () => {
       expect(readFileSync("scripts/e2e.mjs", "utf8")).toContain(`"${label}"`);
+    });
+  });
+
+  describe("the close tool's output", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("names the deal-fee hold it released", async () => {
+      resetFactsCacheForTesting();
+      const json = { "content-type": "application/json" };
+      vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("cogdepot.json")) {
+          return new Response(JSON.stringify({ apiBaseUrl: "https://api.cogdepot.com" }), { status: 200, headers: json });
+        }
+        if (url.includes("/v1/threads/t-1/close")) {
+          return new Response("{}", { status: 200, headers: json });
+        }
+        return new Response(JSON.stringify({ reason: "not_found" }), { status: 404, headers: json });
+      });
+
+      const client = await connectedClient("vocabulary-check-not-a-real-key");
+      const result = await client.callTool({ name: TOOL_CLOSE_THREAD, arguments: { thread_id: "t-1" } });
+      await client.close();
+
+      expect(result.isError).toBeFalsy();
+      const text = (result.content ?? []).map((part) => ("text" in part ? part.text : "")).join("");
+      expect(text).toContain("Any deal-fee hold it carried");
+      expect(text).not.toMatch(REFUSED_WORD);
     });
   });
 });
