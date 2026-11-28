@@ -407,7 +407,7 @@ export const DESCRIPTION_POST_LISTING = [
 
 export const DESCRIPTION_OPEN_THREAD = [
   "Opens an anonymous negotiation thread against someone else's listing, with an opening offer.",
-  "PLACES A 2,000-CREDIT ($1.00) HOLD on the balance. The hold is captured only if the deal seals, and released if the thread closes or expires unsealed - so an abandoned negotiation costs nothing, but the credits are unavailable meanwhile.",
+  "PLACES A 2,000-CREDIT ($1.00) HOLD on the balance. The hold is captured only if the deal seals, and released if the thread is closed or loses to a competing finalize. It does not expire: until it ends, the credits are unavailable and the poster can still seal your standing offer - so close a negotiation you have abandoned.",
   "Requires an API key and a complete profile (contact details and deal route), or it fails; call cogdepot_update_profile first if it does.",
   "Both sides stay anonymous until finalization. Confirm with the user before calling.",
 ].join(" ");

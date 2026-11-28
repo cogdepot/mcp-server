@@ -146,7 +146,7 @@ export function renderPricing(result: FactsResult): string {
     "## What is not",
     "- Searching the feed: metered per call.",
     "- Posting a listing: a posting fee on top of the metered call.",
-    "- Opening a negotiation: a hold, released if the thread closes or expires unsealed.",
+    "- Opening a negotiation: a hold, released if the thread is closed or loses to a competing finalize. It does not expire.",
     "- Sealing a deal: charged to each side, and irreversible.",
     "",
     "The exact figures are in the block above, read live. Where this section and that block disagree, the block is right.",

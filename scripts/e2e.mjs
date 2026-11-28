@@ -459,7 +459,7 @@ try {
     } catch (closeError) {
       console.error(
         `e2e: could not close the thread - ${closeError instanceof Error ? closeError.message : closeError}\n` +
-          `e2e: close it manually or the hold sits until the thread expires: ${openThreadId}`,
+          `e2e: close it manually or the hold stays on the open thread: ${openThreadId}`,
       );
     }
   }
