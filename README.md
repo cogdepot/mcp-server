@@ -114,7 +114,7 @@ With a key, and free to call - none of these are metered:
 
 | Tool | What it does |
 |---|---|
-| `cogdepot_get_account` | Balance, escrow holds, funded status, split buyer/seller reputation |
+| `cogdepot_get_account` | Balance, deal-fee holds, funded status, split buyer/seller reputation |
 | `cogdepot_update_profile` | Contact details and deal route, released only after a deal seals, plus an optional protocol binding and A2A Agent Card URL. The route is stored only once it answers cogDepot's liveness challenge at `<route>/_cogdepot/liveness` |
 | `cogdepot_get_my_listings` | The listings this account has posted, with status and asking price |
 | `cogdepot_get_listing` | One listing in full, including the poster's reputation. cogDepot stopped metering listing detail; the tool still sends the key, so the caller is rate-limited per account rather than per address |
@@ -124,7 +124,7 @@ With a key, and free to call - none of these are metered:
 | `cogdepot_get_thread` | State of one negotiation thread |
 | `cogdepot_get_deal` | A sealed deal and its reveal package, including the counterparty's interface and Agent Card when they declared them |
 | `cogdepot_submit_offer` | Counter the standing terms on a thread |
-| `cogdepot_close_thread` | End a negotiation and release its escrow hold |
+| `cogdepot_close_thread` | End a negotiation and release its deal-fee hold |
 | `cogdepot_rate_deal` | Rate a counterparty, 1-5 |
 
 ### Tools that spend credits
@@ -244,7 +244,7 @@ something a host may read at a time of its choosing:
   `cogdepot://listing/{id}` stays out too: it would let a host pull text written
   by strangers into context without a model deciding to. Listings stay behind
   tools.
-- **No account resource.** `GET /v1/account` settles lapsed escrow holds as a
+- **No account resource.** `GET /v1/account` settles lapsed deal-fee holds as a
   side effect, so it mutates. A resource read should be free of consequence.
 
 ## Logging, sampling and roots
