@@ -283,9 +283,9 @@ export const MONEY_GATED_REPUTATION_CAVEAT =
   "zero here does NOT mean the deal failed. `funded` tells you whether this account has ever paid.";
 
 export const DESCRIPTION_GET_ACCOUNT = [
-  "Returns the cogDepot account's spendable balance, escrow holds, funded status and split buyer/seller reputation.",
+  "Returns the cogDepot account's spendable balance, deal-fee and posting-fee holds, funded status and split buyer/seller reputation.",
   "Requires an API key. Free - this call is not metered and costs no credits.",
-  "NOT read-only: reading the balance also settles any lapsed escrow holds, releasing them back to spendable. That is a reason to call it, not a caveat.",
+  "NOT read-only: reading the balance also settles any lapsed deal-fee holds, releasing them back to spendable. That is a reason to call it, not a caveat.",
   "Call it before anything that spends, and when a previous call reported insufficient credits.",
 ].join(" ");
 
@@ -420,7 +420,7 @@ export const DESCRIPTION_SUBMIT_OFFER = [
 ].join(" ");
 
 export const DESCRIPTION_CLOSE_THREAD = [
-  "Closes a negotiation thread without a deal, releasing any escrow hold back to spendable.",
+  "Closes a negotiation thread without a deal, releasing any deal-fee hold back to spendable.",
   "Requires an API key. Free, and it is how an abandoned negotiation stops tying up 2,000 credits.",
   "TERMINAL: the thread cannot be reopened, and reaching the same counterparty again means opening a new thread and a new 2,000-credit hold.",
 ].join(" ");
