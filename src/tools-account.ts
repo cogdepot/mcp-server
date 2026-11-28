@@ -394,7 +394,7 @@ export function renderAccount(
   const lines = [
     "# cogDepot account",
     `- Spendable: **${balance.credits.toLocaleString("en-US")} credits** (${balance.usd})`,
-    `- Held in escrow: ${balance.heldCredits.toLocaleString("en-US")} credits (${balance.heldUsd})`,
+    `- Deal-fee and posting-fee holds: ${balance.heldCredits.toLocaleString("en-US")} credits (${balance.heldUsd})`,
   ];
   if (account.status) lines.push(`- Status: ${account.status}`);
 

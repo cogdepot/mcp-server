@@ -319,7 +319,7 @@ try {
   // would pass while asserting nothing.
   const negotiatorHeld = credits(
     await call(negotiator, "negotiator", "cogdepot_get_account"),
-    "Held in escrow",
+    "Deal-fee and posting-fee holds",
   );
   if (negotiatorHeld !== undefined && negotiatorHeld < 2000) {
     throw new Error(

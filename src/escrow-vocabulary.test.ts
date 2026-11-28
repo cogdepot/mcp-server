@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { buildServer } from "./core.js";
+import { renderAccount } from "./tools-account.js";
 
 /**
  * Guards the word used for the credits cogDepot sets aside during a negotiation
@@ -12,8 +13,10 @@ import { buildServer } from "./core.js";
  * word this file refuses is the one those descriptions used to carry. It is
  * written once below, as the pattern every refusal here is built from.
  *
- * What is checked is the listing a client reads (tools and prompts) and the
- * documents named below. The text a tool returns when it is called is not.
+ * What is checked is the listing a client reads (tools and prompts), the held
+ * line of the account output, and the documents named below. The rest of the
+ * text a tool returns when it is called is not. That held line's label also has
+ * to appear in the end-to-end script, which finds the line by it.
  */
 
 const REFUSED_WORD = /escrow/i;
@@ -74,5 +77,28 @@ describe("the fee holds keep the README's names", () => {
 
   it.each(SHIPPED_AND_PUBLISHED_FILES)("%s does not use the refused word", (file) => {
     expect(readFileSync(file, "utf8")).not.toMatch(REFUSED_WORD);
+  });
+
+  describe("the account output's held line", () => {
+    // 1,000,000 uUSD is $1.00, which is 2,000 credits: the size of one deal-fee hold.
+    const rendered = renderAccount({ balance_micro: 0, held_micro: 1_000_000 }, "1 credit ($0.0005)");
+    const lines = rendered.split("\n");
+    const heldLine = lines[lines.findIndex((line) => line.startsWith("- Spendable:")) + 1] ?? "";
+    // The label is read out of the rendered text and never restated here, so the
+    // test follows the output wherever the output goes.
+    const label = /^- ([^:]+):/.exec(heldLine)?.[1] ?? "";
+
+    it("is the line after the spendable one, and carries the held figure", () => {
+      expect(heldLine).toContain("2,000 credits");
+      expect(label).not.toBe("");
+    });
+
+    it("does not use the refused word", () => {
+      expect(heldLine).not.toMatch(REFUSED_WORD);
+    });
+
+    it("is the label the end-to-end script looks for, which skips its hold check silently when they differ", () => {
+      expect(readFileSync("scripts/e2e.mjs", "utf8")).toContain(`"${label}"`);
+    });
   });
 });
