@@ -328,7 +328,8 @@ export function registerNegotiationTools(server: McpServer, client: CogDepotClie
       annotations: {
         title: TITLE_OPEN_THREAD,
         readOnlyHint: false,
-        // Not destructive: the hold is released if the thread closes or expires,
+        // Not destructive: the hold is released if the thread is closed or loses to
+        // a competing finalize,
         // so nothing is permanently lost. It is still 2,000 credits made
         // unavailable, which is why the description leads with that.
         destructiveHint: false,
@@ -348,8 +349,9 @@ export function registerNegotiationTools(server: McpServer, client: CogDepotClie
             renderRecord("Negotiation opened", thread),
             "",
             "2,000 credits ($1.00) are now held and unavailable to spend. They are captured only " +
-              "if this deal seals, and released if the thread is closed or expires unsealed - so " +
-              "close a negotiation you have abandoned rather than leaving it to expire.",
+              "if this deal seals, and released if the thread is closed or loses to a competing " +
+              "finalize. The hold does not expire, and the poster can still seal your standing " +
+              "offer - so close a negotiation you have abandoned rather than leaving it open.",
             "",
             `idempotency_key: ${key}`,
             IDEMPOTENCY_NOTE,
@@ -451,7 +453,7 @@ export function registerNegotiationTools(server: McpServer, client: CogDepotClie
         });
         return toolText(
           [
-            `Thread ${thread_id} is closed and cannot be reopened. Any escrow hold it carried has ` +
+            `Thread ${thread_id} is closed and cannot be reopened. Any deal-fee hold it carried has ` +
               "been released back to spendable - confirm with cogdepot_get_account. Reaching this " +
               "counterparty again means a new thread and a new 2,000-credit hold.",
             "",

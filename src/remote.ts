@@ -1,7 +1,7 @@
 /**
- * The remote HTTP entrypoint - the sibling to stdio.ts that core.ts decision L4
- * was written for. `buildServer` is reused untouched; only the transport and
- * where the credential comes from differ.
+ * The remote HTTP entrypoint - the sibling to stdio.ts that core.ts was written
+ * to allow. `buildServer` is reused untouched; only the transport and where the
+ * credential comes from differ.
  *
  * It serves in one of two modes, chosen once at startup by whether the OAuth
  * environment is set:

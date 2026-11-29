@@ -120,7 +120,7 @@ function renderReputation(handle: string, body: Record<string, unknown>): string
   lines.push(
     "",
     "How to weigh this: finalized_count is the unfakeable figure - it is never seeded and each one cost both sides a real fee. " +
-      "cogDepot attests only to deals it settled, and a rating moves only when at least one side was funded with real money, " +
+      "cogDepot attests only to deals sealed on it, and a rating moves only when at least one side was funded with real money, " +
       "so a pair of unfunded accounts trading with each other move no counters at all.",
   );
 
@@ -203,7 +203,7 @@ async function fetchReputation(
  * `readOnlyHint` is true and means it: this is an unauthenticated GET against a
  * public document that settles nothing and debits nothing. That is unlike
  * `cogdepot_get_account`, which cannot claim it because reading an account
- * settles lapsed escrow holds, and unlike the metered feed read, which debits
+ * settles lapsed deal-fee holds, and unlike the metered feed read, which debits
  * a credit. The hints drive host auto-permissions, so the distinction is load
  * bearing rather than decorative.
  */

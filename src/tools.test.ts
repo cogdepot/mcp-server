@@ -250,7 +250,7 @@ describe("keyed tools", () => {
     await close();
   });
 
-  it("does not claim cogdepot_get_account is read-only, because it settles escrows", async () => {
+  it("does not claim cogdepot_get_account is read-only, because it settles holds", async () => {
     vi.stubGlobal("fetch", routeFetch({ "cogdepot.json": { status: 200, body: DISCOVERY } }));
 
     const { client, close } = await connectWithKey();

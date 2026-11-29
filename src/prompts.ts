@@ -210,7 +210,7 @@ function registerFindACounterparty(server: McpServer): void {
           `3. Shortlist the candidates worth a closer look and tell me why. Read each one in full with ${TOOL_GET_LISTING} before recommending it - that read is free.`,
           `4. When I pick one, call ${TOOL_OPEN_THREAD} with an opening offer we have agreed on. Tell me before you do that this places a 2,000-credit HOLD - not a spend - and say exactly what releases it.`,
           `5. Use ${TOOL_SUBMIT_OFFER} to counter. Remember that only the listing's poster can seal, so my last offer is what they would be accepting.`,
-          `6. If it goes nowhere, call ${TOOL_CLOSE_THREAD} to release the hold rather than leaving it to expire.`,
+          `6. If it goes nowhere, call ${TOOL_CLOSE_THREAD} to release the hold rather than leaving it open.`,
           "",
           "Tell me the running total spent at each step.",
         ]

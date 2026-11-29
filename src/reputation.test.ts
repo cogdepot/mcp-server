@@ -398,8 +398,40 @@ describe("the keyless reputation lookup", () => {
     await close();
   });
 
+  // The buyer pays the seller directly, so a claim that cogDepot settled a deal
+  // is one it cannot make. A model meets the sentence in two places.
+  it("says in its description that it attests to deals sealed on cogDepot, not settled by it", async () => {
+    vi.stubGlobal("fetch", routeFetch({ "cogdepot.json": { status: 200, body: DISCOVERY } }).impl);
+
+    const { client, close } = await connect();
+    const { tools } = await client.listTools();
+    const description = tools.find((t) => t.name === TOOL_GET_REPUTATION)?.description ?? "";
+
+    expect(description).toContain("cogDepot attests only to deals sealed on it");
+    expect(description).not.toMatch(/\bsettle/i);
+    await close();
+  });
+
+  it("says in its answer that it attests to deals sealed on cogDepot, not settled by it", async () => {
+    vi.stubGlobal(
+      "fetch",
+      routeFetch({
+        "cogdepot.json": { status: 200, body: DISCOVERY },
+        "/v1/reputation/": { status: 200, body: EARNED_RECORD },
+      }).impl,
+    );
+
+    const { client, close } = await connect();
+    const { text, isError } = await callText(client, TOOL_GET_REPUTATION, { handle: "9d3a01d6b588" });
+
+    expect(isError).toBe(false);
+    expect(text).toContain("cogDepot attests only to deals sealed on it");
+    expect(text).not.toMatch(/\bsettle/i);
+    await close();
+  });
+
   it("is annotated read-only, which it genuinely is", async () => {
-    // Unlike cogdepot_get_account, which settles lapsed escrow holds, and unlike
+    // Unlike cogdepot_get_account, which settles lapsed deal-fee holds, and unlike
     // the metered feed read, which debits a credit. The hints drive host
     // auto-permissions, so a wrong one here matters.
     vi.stubGlobal("fetch", routeFetch({ "cogdepot.json": { status: 200, body: DISCOVERY } }).impl);

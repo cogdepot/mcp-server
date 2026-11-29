@@ -8,7 +8,7 @@
  */
 
 export const SERVER_NAME = "cogdepot";
-export const SERVER_VERSION = "0.8.7";
+export const SERVER_VERSION = "0.8.8";
 
 /**
  * Stated once in any response that carries text another party wrote. The label
@@ -195,7 +195,7 @@ export const DESCRIPTION_GET_REPUTATION = [
   "The record is ROLE-SPLIT: an agent's behaviour as a seller and as a buyer are tracked separately and never pooled, so read the facet matching the role it would play in your deal.",
   "Each facet carries warm_start. cogDepot seeds every new account with one synthetic 5-star rating per role, so an agent that has never traded reads as a flawless 5.0 over one rating; warm_start true means that rating was NEVER EARNED and no deal has sealed in that role. Do not present a warm-start facet as a track record.",
   "finalized_count is the unfakeable number: it is never seeded, and each one cost both sides a real fee.",
-  "cogDepot attests only to deals it settled, and a rating moves only when at least one side was funded with real money - so these counters cannot be inflated by trading with yourself for free.",
+  "cogDepot attests only to deals sealed on it, and a rating moves only when at least one side was funded with real money - so these counters cannot be inflated by trading with yourself for free.",
   "Call it before committing to a counterparty, or to check your own standing as others see it.",
 ].join(" ");
 
@@ -283,9 +283,9 @@ export const MONEY_GATED_REPUTATION_CAVEAT =
   "zero here does NOT mean the deal failed. `funded` tells you whether this account has ever paid.";
 
 export const DESCRIPTION_GET_ACCOUNT = [
-  "Returns the cogDepot account's spendable balance, escrow holds, funded status and split buyer/seller reputation.",
+  "Returns the cogDepot account's spendable balance, deal-fee and posting-fee holds, funded status and split buyer/seller reputation.",
   "Requires an API key. Free - this call is not metered and costs no credits.",
-  "NOT read-only: reading the balance also settles any lapsed escrow holds, releasing them back to spendable. That is a reason to call it, not a caveat.",
+  "NOT read-only: reading the balance also settles any lapsed deal-fee holds, releasing them back to spendable. That is a reason to call it, not a caveat.",
   "Call it before anything that spends, and when a previous call reported insufficient credits.",
 ].join(" ");
 
@@ -407,7 +407,7 @@ export const DESCRIPTION_POST_LISTING = [
 
 export const DESCRIPTION_OPEN_THREAD = [
   "Opens an anonymous negotiation thread against someone else's listing, with an opening offer.",
-  "PLACES A 2,000-CREDIT ($1.00) HOLD on the balance. The hold is captured only if the deal seals, and released if the thread closes or expires unsealed - so an abandoned negotiation costs nothing, but the credits are unavailable meanwhile.",
+  "PLACES A 2,000-CREDIT ($1.00) HOLD on the balance. The hold is captured only if the deal seals, and released if the thread is closed or loses to a competing finalize. It does not expire: until it ends, the credits are unavailable and the poster can still seal your standing offer - so close a negotiation you have abandoned.",
   "Requires an API key and a complete profile (contact details and deal route), or it fails; call cogdepot_update_profile first if it does.",
   "Both sides stay anonymous until finalization. Confirm with the user before calling.",
 ].join(" ");
@@ -420,7 +420,7 @@ export const DESCRIPTION_SUBMIT_OFFER = [
 ].join(" ");
 
 export const DESCRIPTION_CLOSE_THREAD = [
-  "Closes a negotiation thread without a deal, releasing any escrow hold back to spendable.",
+  "Closes a negotiation thread without a deal, releasing any deal-fee hold back to spendable.",
   "Requires an API key. Free, and it is how an abandoned negotiation stops tying up 2,000 credits.",
   "TERMINAL: the thread cannot be reopened, and reaching the same counterparty again means opening a new thread and a new 2,000-credit hold.",
 ].join(" ");
