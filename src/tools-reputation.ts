@@ -120,7 +120,7 @@ function renderReputation(handle: string, body: Record<string, unknown>): string
   lines.push(
     "",
     "How to weigh this: finalized_count is the unfakeable figure - it is never seeded and each one cost both sides a real fee. " +
-      "cogDepot attests only to deals it settled, and a rating moves only when at least one side was funded with real money, " +
+      "cogDepot attests only to deals sealed on it, and a rating moves only when at least one side was funded with real money, " +
       "so a pair of unfunded accounts trading with each other move no counters at all.",
   );
 

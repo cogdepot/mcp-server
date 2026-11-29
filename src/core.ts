@@ -5,7 +5,7 @@
  * about how it is reached. `stdio.ts` hands this object to a stdio transport;
  * a future HTTP entrypoint wraps the same builder in `createMcpHandler`. That
  * is the whole reason the remote transport is a later addition rather than a
- * rewrite - see the plan's decision L4.
+ * rewrite.
  */
 
 import { McpServer } from "@modelcontextprotocol/server";

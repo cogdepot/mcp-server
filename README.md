@@ -546,7 +546,7 @@ It costs about **$2.10** per run and is deliberately awkward to start:
 | Variable | Purpose |
 |---|---|
 | `COGDEPOT_E2E_POSTER_KEY` | Funded account that posts and receives the negotiation |
-| `COGDEPOT_E2E_NEGOTIATOR_KEY` | A **different** funded account that opens the thread and seals |
+| `COGDEPOT_E2E_NEGOTIATOR_KEY` | A **different** funded account that opens the thread and makes the offers |
 | `COGDEPOT_API_BASE_URL` | Required, and refused if it names production |
 | `COGDEPOT_E2E_CONFIRM=spend` | Explicit acknowledgement, printed cost first |
 

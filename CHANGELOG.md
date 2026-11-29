@@ -7,12 +7,12 @@ called the deal-fee hold and the posting-fee hold, and the texts that tied a
 hold's end to a thread expiring now say what does end it. No tool, prompt or
 resource was added or removed, and no tool behaves differently. Prices, amounts,
 tool names, annotations and schemas are unchanged. What changed is the wording of
-three tool descriptions, the pricing resource, one prompt, the README and the
-text three tools return (opening a thread, closing one and reading the account).
-The bundled copy of the discovery document that the server falls back to is also
-refreshed. A client that looks for the old wording in one of those three results
-has to look for the new wording; for the account that is a renamed label,
-described below.
+four tool descriptions, the pricing resource, one prompt, the README and the text
+four tools return (opening a thread, closing one, reading the account and reading
+a reputation record). The bundled copy of the discovery document that the server
+falls back to is also refreshed. A client that looks for the old wording in one of
+those four results has to look for the new wording; for the account that is a
+renamed label, described below.
 
 ### Fixed
 
@@ -47,9 +47,13 @@ described below.
   hold does not expire and what releases it. The resources section says the
   account read settles lapsed deal-fee holds. The end-to-end section says a
   run that dies before sealing has its hold released rather than left held on an
-  open thread, which never expires.
-- **One README sentence on reputation is reworded.** It now says cogDepot attests
-  only to deals sealed on it.
+  open thread, which never expires, and its key table says the negotiator's account
+  makes the offers; it used to say it seals, which only the poster can.
+- **The reputation texts say what cogDepot attests to.** The
+  `cogdepot_get_reputation` description and answer and one README sentence now say
+  cogDepot attests only to deals sealed on it. They used to say deals it settled,
+  and cogDepot never settles a trade: the buyer pays the seller directly. A test
+  holds the description and the answer.
 - **The offline pricing fallback is refreshed.** The bundled
   `src/facts-snapshot.json`, served when the live discovery document cannot be
   fetched, is refreshed from the live document. It lists four more discovery
