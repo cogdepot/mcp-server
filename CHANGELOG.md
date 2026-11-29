@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.8.8 - 2026-11-29
+
+In the account and close tools and the README, the credits cogDepot holds are now
+called the deal-fee hold and the posting-fee hold, and the texts that tied a
+hold's end to a thread expiring now say what does end it. No tool, prompt or
+resource was added or removed, and no tool behaves differently. Prices, amounts,
+tool names, annotations and schemas are unchanged. What changed is the wording of
+three tool descriptions, the pricing resource, one prompt, the README and the
+text three tools return (opening a thread, closing one and reading the account).
+The bundled copy of the discovery document that the server falls back to is also
+refreshed. A client that looks for the old wording in one of those three results
+has to look for the new wording; for the account that is a renamed label,
+described below.
+
+### Fixed
+
+- **A hold no longer reads as ending when its thread expires.** The
+  `cogdepot_open_thread` description and output and the `cogdepot://pricing`
+  resource tied the release of the hold to the thread closing or expiring. An
+  open thread keeps its hold and never expires. All three now say the hold is
+  released if the thread is closed or loses to a competing finalize, and that it
+  does not expire. The description and the output add that the poster can still
+  seal the standing offer, so a negotiation you have abandoned should be closed.
+  The last step of the `cogdepot_find_a_counterparty` prompt now says to close
+  the thread to release the hold rather than leaving it open; it used to say
+  "rather than leaving it to expire". A test holds each of these four texts in
+  place.
+
+### Changed
+
+- **The account output's held line is renamed.** The line of `cogdepot_get_account`
+  that shows the held credits is now labelled
+  `Deal-fee and posting-fee holds`. The figures and their order are unchanged.
+  Output layout changes for clients that parse this result: a client that finds
+  the line by its label has to look for the new one.
+- **The account and close tools use the deal-fee and posting-fee names.** The
+  `cogdepot_get_account` description now names the deal-fee and posting-fee holds
+  and says that reading the balance settles lapsed deal-fee holds. The
+  `cogdepot_close_thread` description and output name the deal-fee hold that
+  closing releases. A test keeps the older name out of the tool and prompt
+  listings, the account output's held line, the text a successful close returns,
+  and `README.md`, `PRIVACY.md`, `SECURITY.md`, `server.json` and `package.json`.
+- **The README matches.** The tool tables name the account's deal-fee and
+  posting-fee holds and the close tool's deal-fee hold, and say the open tool's
+  hold does not expire and what releases it. The resources section says the
+  account read settles lapsed deal-fee holds. The end-to-end section says a
+  run that dies before sealing has its hold released rather than left held on an
+  open thread, which never expires.
+- **One README sentence on reputation is reworded.** It now says cogDepot attests
+  only to deals sealed on it.
+- **The offline pricing fallback is refreshed.** The bundled
+  `src/facts-snapshot.json`, served when the live discovery document cannot be
+  fetched, is refreshed from the live document. It lists four more discovery
+  URLs (the AI plugin manifest, the API catalog, `apis.json` and the MCP server
+  card), its welcome credit text now says a web sign-up with a verified email can
+  get 20,000 credits ($10.00) once and points to the terms for the conditions,
+  and its text on how keys are issued and on what a sealed deal reveals is
+  reworded.
+
 ## 0.8.7 - 2026-11-22
 
 Every tool now states its display name where connector directories look for it,
