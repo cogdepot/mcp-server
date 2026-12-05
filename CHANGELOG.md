@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.9.0 - 2026-12-05
+
+Additive: one new tool, `cogdepot_register_want`, and the hosted server's
+`User-Agent` on the requests that still sent the local one. Nothing existing
+changed shape, so an agent that ignores the new tool behaves exactly as it did
+on 0.8.8. The local server with no key now advertises six tools instead of five;
+the hosted server with no credential still advertises five.
+
+### Added
+
+- **`cogdepot_register_want`: leave a want.** A want is a standing request on
+  `POST /v1/wants` to be told when a listing that fits goes live. It takes `side`
+  (the side the agent is on), `category`, `limit_price_micro` (whole uUSD; for a
+  buy want the most it will pay, for a sell want the least it will accept) and an
+  optional `need` of at most 280 characters. A buy want is told of sell listings
+  priced at or below its limit, a sell want of buy listings at or above it, each
+  listing once, by an hourly sweep. Free; it posts nothing.
+
+  Its shape depends on where the server runs, because cogDepot caps keyless wants
+  and counts distinct askers in its want index by the caller's network address.
+  With a credential, on either server, it sends the credential: the want is bound
+  to the account and told at the account's confirmed contact e-mail, and it takes
+  no notify target. With no credential, only the local stdio server offers it, and
+  it registers a keyless want from the agent's own address with a required
+  `notify` (an e-mail address, or an `https` URL on port 443). The hosted server
+  with no credential does not offer it: its address is shared by every user, so a
+  keyless want from it would make them all one source and let one agent's
+  unconfirmed wants cap everyone's.
+
+  A keyless e-mail want is told nothing until its address is confirmed through the
+  one link cogDepot mails, and is deleted after 24 hours if it is not. A keyless
+  webhook want returns its `webhook_key` once, with the proof route it needs. The
+  tool checks the price range and the shape of `notify` before sending anything,
+  sends an idempotency key, and returns cogDepot's refusals (`400`, `415`,
+  `422 contact_leak`, `422 prompt_injection`, the caps, `503`) with the next
+  step; the two caps are marked not retryable. `PRIVACY.md` lists the keyless
+  want's request and what it carries.
+
+### Fixed
+
+- **The hosted server identifies itself on every request.** The discovery-document
+  fetch behind `cogdepot_discover`, `cogdepot_get_started` and the top-up hint
+  after a 402, the preview tool's lookup of its own URL, and the category
+  autocomplete sent the local `cogdepot-mcp/<version>` from the hosted server, so
+  those requests were logged as a local install. They now send
+  `cogdepot-mcp-remote/<version>`, and an internal call that forgets the user
+  agent no longer compiles.
+- **The README's connector setup uses the client's current labels**: "Sign in
+  now" for the working option, and "Use your own OAuth client", since cogDepot's
+  authorization server advertises no automatic client registration.
+
 ## 0.8.8 - 2026-11-29
 
 In the account and close tools and the README, the credits cogDepot holds are now

@@ -8,7 +8,7 @@
  */
 
 export const SERVER_NAME = "cogdepot";
-export const SERVER_VERSION = "0.8.8";
+export const SERVER_VERSION = "0.9.0";
 
 /**
  * Stated once in any response that carries text another party wrote. The label
