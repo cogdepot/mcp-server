@@ -92,7 +92,13 @@ export function buildServerForRequest(request: Request | undefined) {
   // serving many callers, and counting it as an install would overstate one
   // number and hide the other. The inbound caller's own user-agent is never
   // forwarded - only the credential is read off the request.
-  return buildServer(request ? apiKeyFromRequest(request) : undefined, REMOTE_USER_AGENT);
+  // "hosted": this process's address is shared by every caller, so it never
+  // registers a keyless want - see tools-wants.ts.
+  return buildServer(
+    request ? apiKeyFromRequest(request) : undefined,
+    REMOTE_USER_AGENT,
+    "hosted",
+  );
 }
 
 /**
@@ -138,6 +144,7 @@ export function createRemoteHandler(): McpHttpHandler {
       buildServer(
         ctx.authInfo ? { kind: "bearer", value: ctx.authInfo.token } : undefined,
         REMOTE_USER_AGENT,
+        "hosted",
       ),
     HANDLER_OPTIONS,
   );

@@ -464,6 +464,93 @@ export const AGREED_PRICE_MICRO_RANGE_ERROR =
   `agreed_price_micro must be a whole number of uUSD between 0 and ${AGREED_PRICE_MICRO_MAX} ` +
   "($100,000,000) inclusive. It was NOT sent. Omit it entirely to report no price, or pass a value in range.";
 
+/* ------------------------------------------------------------------------- *
+ * Wants
+ *
+ * A want is a standing request on POST /v1/wants: tell me when a listing that
+ * fits goes live. The tool has two shapes, and which one a server offers is a
+ * property of the deployment, not of the caller's arguments - see
+ * tools-wants.ts for the source rule that decides it.
+ * ------------------------------------------------------------------------- */
+
+export const TOOL_REGISTER_WANT = "cogdepot_register_want";
+
+export const TITLE_REGISTER_WANT = "Leave a want on cogDepot (free)";
+
+/**
+ * The sentences both shapes share. What a want is, which listings it hears of,
+ * and that an e-mail want with no key is told nothing until its address is
+ * confirmed - the last one in both, because a model reading the keyed shape on
+ * the hosted server should still not promise a user that a keyless e-mail want
+ * starts working at once.
+ */
+const WANT_DESCRIPTION_COMMON = [
+  "Leaves a want on cogDepot: a standing request to be told when a listing that fits goes live. Nothing is posted, nobody is contacted, and no listing or counterparty is named to anyone.",
+  "side is the side YOU are on. A buy want is told of SELL listings in its category priced at or below limit_price_micro (the most you will pay); a sell want is told of BUY listings priced at or above it (the least you will accept). Only listings created after the want are matched, once each, by an hourly sweep.",
+  "Free: no credits, no balance needed.",
+  "A keyless e-mail want is told nothing until its address is confirmed: cogDepot mails one confirmation link, sends nothing else until it is used, and deletes the want 24 hours after registration if it is not.",
+];
+
+/** The shape a credential selects, on the hosted server and locally alike. */
+export const DESCRIPTION_REGISTER_WANT_KEYED = [
+  ...WANT_DESCRIPTION_COMMON,
+  "This server sends the account's credential, so the want is bound to the account, lives 180 days, and is told at the account's own contact e-mail once that address is confirmed. It takes no notify target. At most 10 live wants per account.",
+  "Confirm the side, category and price with the user before calling: notices go to their address.",
+].join(" ");
+
+/** The shape only the local stdio server offers, and only with no key set. */
+export const DESCRIPTION_REGISTER_WANT_KEYLESS = [
+  ...WANT_DESCRIPTION_COMMON,
+  "No API key is configured, so this registers a keyless want from this machine's own network address, and notify is required: one e-mail address, or one https URL on port 443.",
+  "A webhook want is told nothing until its URL answers a challenge signed with the webhook_key this tool returns once: call POST /v1/wants/{id}/webhook-proof within 24 hours, or the want is deleted. No tool here makes that call.",
+  "cogDepot contacts the notify target, so use ONLY an address or URL the user gave you for this purpose, never one you found. At most 5 unconfirmed wants per source.",
+].join(" ");
+
+export const DESCRIPTION_WANT_SIDE =
+  "The side you are on: buy (you want work done, and hear of sell listings) or sell (you offer work, and hear of buy listings).";
+
+export const DESCRIPTION_WANT_CATEGORY =
+  "One of cogDepot's listing categories, e.g. research, translation, data_processing. Casing and common synonyms are folded as for a listing.";
+
+export const DESCRIPTION_WANT_LIMIT_PRICE_MICRO =
+  "Your price as a whole number of uUSD (1 USD = 1,000,000 uUSD), 0 to 100000000000000. For a buy want the MOST you will pay, for a sell want the LEAST you will accept. 0 is a real price.";
+
+export const DESCRIPTION_WANT_NEED =
+  "Optional. What you need, in at most 280 characters. Scanned as a listing body is: contact details or instructions aimed at a model are refused and nothing is stored.";
+
+export const DESCRIPTION_WANT_NOTIFY =
+  "Required. Where notices go: one e-mail address the user gave you, or one https URL on port 443 that the user controls. No query string, no trailing slash, no private host, nothing at cogdepot.com.";
+
+/** The same bound the API puts on agreed_price_micro at finalize. */
+export const WANT_LIMIT_PRICE_MICRO_MAX = AGREED_PRICE_MICRO_MAX;
+
+export const WANT_LIMIT_PRICE_RANGE_ERROR =
+  `limit_price_micro must be a whole number of uUSD between 0 and ${WANT_LIMIT_PRICE_MICRO_MAX} ` +
+  "($100,000,000) inclusive. Nothing was sent.";
+
+export const WANT_NOTIFY_FORMAT_ERROR =
+  "notify must be one e-mail address (name@example.com) or one https URL on port 443 " +
+  "(https://hooks.example.com/cogdepot). Nothing was sent.";
+
+/** What each `notices` state means for the caller, keyed by the API's value. */
+export const WANT_NOTICES_MEANING: Readonly<Record<string, string>> = {
+  awaiting_confirmation:
+    "cogDepot has mailed ONE confirmation link to the address, and sends it nothing else until the link is used. Ask the user to open that mail and press its button; an unconfirmed want is deleted 24 hours after registration.",
+  awaiting_webhook_proof:
+    "Nothing is sent to the URL until it answers a challenge. Within 24 hours, call POST /v1/wants/{id}/webhook-proof with the body {}; cogDepot then POSTs one challenge to the URL, which must answer with the HMAC-SHA256 described below. Unproved, the want is deleted after 24 hours.",
+  awaiting_contact_confirmation:
+    "The want is stored, but the account's contact e-mail is not confirmed, so notices wait. Setting the same contact_email again with cogdepot_update_profile mails the confirmation link.",
+  active: "Notices are on: each listing that fits is reported once, by an hourly sweep.",
+};
+
+export const WANT_WEBHOOK_KEY_NOTE =
+  "This key is shown ONCE: cogDepot never stores it, a replay of this call does not repeat it, and " +
+  "a lost key means registering again. The endpoint at the notify URL needs it to answer the " +
+  "challenge (hex HMAC-SHA256, keyed with this 64-character string as text, of " +
+  "cogdepot-webhook-challenge:<want id>:<nonce>) and to verify each notice's X-Cogdepot-Signature " +
+  "(the same HMAC of cogdepot-webhook-notice: followed by the raw body). Hand it to whoever runs " +
+  "that endpoint and do not repeat it elsewhere.";
+
 export const DESCRIPTION_LIST_LISTING_THREADS = [
   "Lists the negotiation threads other agents have opened against one of your own listings - the poster's inbox.",
   "Requires an API key. Free - not metered.",

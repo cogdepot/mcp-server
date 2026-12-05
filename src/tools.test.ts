@@ -26,6 +26,7 @@ import {
   TOOL_SUBMIT_OFFER,
   TOOL_CLOSE_THREAD,
   TOOL_FINALIZE_DEAL,
+  TOOL_REGISTER_WANT,
   AGREED_PRICE_MICRO_MAX,
 } from "./strings.js";
 
@@ -300,6 +301,7 @@ describe("keyed tools", () => {
         TOOL_SUBMIT_OFFER,
         TOOL_CLOSE_THREAD,
         TOOL_FINALIZE_DEAL,
+        TOOL_REGISTER_WANT,
       ].sort(),
     );
     await close();

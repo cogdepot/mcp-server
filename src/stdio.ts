@@ -15,6 +15,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { resolveApiBaseUrl, setApiBaseUrl } from "./config.js";
 import { buildServer } from "./core.js";
 import { setStageKey } from "./stage-key.js";
+import { USER_AGENT } from "./strings.js";
 
 async function main(): Promise<void> {
   // Resolved before anything else so an invalid override stops the process
@@ -25,7 +26,10 @@ async function main(): Promise<void> {
   // After the base URL, because it refuses a stage key aimed at production.
   setStageKey(process.env["COGDEPOT_STAGE_KEY"]);
 
-  const server = buildServer(process.env["COGDEPOT_API_KEY"]);
+  // "local": this process runs on the agent's own machine, so a keyless want it
+  // registers comes from the agent's own address - the one thing that makes a
+  // keyless want safe to offer. See tools-wants.ts.
+  const server = buildServer(process.env["COGDEPOT_API_KEY"], USER_AGENT, "local");
   await server.connect(new StdioServerTransport());
 }
 
