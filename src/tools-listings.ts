@@ -60,7 +60,6 @@ import {
   TOOL_POST_LISTING,
   TOOL_PREVIEW_LISTINGS,
   UNTRUSTED_NOTICE,
-  USER_AGENT,
 } from "./strings.js";
 import { toolError, toolText } from "./tool-result.js";
 
@@ -75,7 +74,7 @@ const HEADLINE_FIELDS = [
 ] as const;
 
 /** Free and keyless. Registered unconditionally. */
-export function registerPreviewTool(server: McpServer, userAgent: string = USER_AGENT): void {
+export function registerPreviewTool(server: McpServer, userAgent: string): void {
   server.registerTool(
     TOOL_PREVIEW_LISTINGS,
     {
@@ -94,7 +93,7 @@ export function registerPreviewTool(server: McpServer, userAgent: string = USER_
     },
     async () => {
       try {
-        const url = await resolvePreviewUrl();
+        const url = await resolvePreviewUrl(userAgent);
         return toolText(
           renderListings(await fetchPreview(url, userAgent), "Live cogDepot listings (preview)"),
         );
@@ -355,8 +354,8 @@ function renderOneListing(
  * base URL - but a tool that renders whatever it fetched as "cogDepot listings"
  * is still worth pinning to cogDepot.
  */
-async function resolvePreviewUrl(): Promise<string> {
-  const { facts } = await getFacts();
+async function resolvePreviewUrl(userAgent: string): Promise<string> {
+  const { facts } = await getFacts(userAgent);
   const preview = facts["keylessPreview"];
   const stated =
     typeof preview === "object" && preview !== null
@@ -396,7 +395,7 @@ async function resolvePreviewUrl(): Promise<string> {
  */
 async function fetchPreview(
   url: string,
-  userAgent: string = USER_AGENT,
+  userAgent: string,
 ): Promise<Record<string, unknown>[]> {
   let response: Response;
   try {
@@ -624,11 +623,11 @@ export function resetPreviewCategories(): void {
  * value absent from the preview's sample of 20 is legal - the completion offers
  * what is demonstrably in use rather than constraining the field.
  */
-export async function listPreviewCategories(): Promise<string[]> {
+export async function listPreviewCategories(userAgent: string): Promise<string[]> {
   const cached = categoryCache;
   if (cached && Date.now() - cached.fetchedAtMs < FACTS_TTL_MS) return cached.categories;
 
-  const listings = await fetchPreview(await resolvePreviewUrl());
+  const listings = await fetchPreview(await resolvePreviewUrl(userAgent), userAgent);
   const seen = new Set<string>();
   for (const listing of listings) {
     const category = text(listing["category"]);

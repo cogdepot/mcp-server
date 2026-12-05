@@ -33,6 +33,17 @@ const REQUIRED_TOOLS = [
 ];
 
 /**
+ * Advertised by this stdio build with or without a key, and never called here.
+ *
+ * cogdepot_register_want registers a want: with no key it is the keyless shape
+ * only the local server offers (cogDepot mails or challenges the notify target),
+ * and with a key it is bound to the account. Either way a smoke run against
+ * production must not leave one, so it is pinned in the tool set and kept out
+ * of REQUIRED_TOOLS, which the call loop below walks.
+ */
+const ADVERTISED_NOT_CALLED = ["cogdepot_register_want"];
+
+/**
  * With a key configured the server must additionally expose the keyed tools.
  * The spec permits the tool set to vary by the authorization presented, and
  * this asserts it actually does rather than advertising tools that can only
@@ -135,7 +146,7 @@ const { tools } = await client.listTools();
 const names = tools.map((t) => t.name).sort();
 console.log(`tools/list -> ${names.join(", ")}`);
 
-for (const required of REQUIRED_TOOLS) {
+for (const required of [...REQUIRED_TOOLS, ...ADVERTISED_NOT_CALLED]) {
   if (!names.includes(required)) fail(`tools/list is missing ${required}`);
 }
 
@@ -154,7 +165,11 @@ if (apiKey) {
 // was exactly the tool it was meant to catch. Pinning means any new tool fails
 // here until somebody adds it deliberately - and that moment is when they have
 // to decide whether it costs the user money and annotate it accordingly.
-const EXPECTED = [...REQUIRED_TOOLS, ...(apiKey ? KEYED_TOOLS : [])].sort();
+const EXPECTED = [
+  ...REQUIRED_TOOLS,
+  ...ADVERTISED_NOT_CALLED,
+  ...(apiKey ? KEYED_TOOLS : []),
+].sort();
 if (JSON.stringify(names) !== JSON.stringify(EXPECTED)) {
   fail(`unexpected tool set.\n  got:      ${names.join(", ")}\n  expected: ${EXPECTED.join(", ")}`);
 }

@@ -49,6 +49,13 @@ const COVERED = {
   "POST /v1/threads/{id}/finalize": "cogdepot_finalize_deal",
   // An owner self-read the tool called before the spec described the route.
   "GET /v1/listings/mine": "cogdepot_get_my_listings",
+  // A want, not a message: the tool never sends kind message, so the
+  // operator-note half of this route stays without a tool. The keyless shape,
+  // which makes cogDepot mail or challenge the notify target the caller names,
+  // is offered only by the local stdio server, from the agent's own address,
+  // and its description tells a model to use only a target the user gave it;
+  // the hosted server sends the caller's credential or offers nothing.
+  "POST /v1/wants": "cogdepot_register_want",
 };
 
 /** Paths deliberately not exposed, each with the decision behind it. */
@@ -130,14 +137,6 @@ const EXCLUDED = {
     "want something and, from five of them, a band for the median limit price. A fact a " +
     "seller's model could act on when deciding what to list and at what price, on the same " +
     "footing as GET /stats.json. No tool yet, by decision: one is planned for a later release.",
-  "POST /v1/wants":
-    "Registers a want - a standing request to be told when a matching listing goes live - " +
-    "or, with kind message, leaves a note for cogDepot's operator. No tool yet, by decision. " +
-    "A keyless want mails a confirmation link to, or sends a challenge to, whatever address " +
-    "or URL the caller names, so an unattended tool could make cogDepot contact a party who " +
-    "never asked: the harm-to-a-third-party reasoning of the dispute entry above. A keyed " +
-    "want notifies only the account's own contact e-mail and carries none of that risk; a " +
-    "tool for that form alone is planned for a later release.",
   "POST /v1/wants/confirm":
     "Confirms a keyless want's e-mail address with the token from the link mailed to it. " +
     "Posting that token is the mailbox owner's consent to be mailed, made from their own " +
@@ -146,11 +145,13 @@ const EXCLUDED = {
   "POST /v1/wants/unsubscribe":
     "Deletes a want with the token from the unsubscribe link every notice carries. The " +
     "token lives in the recipient's mail and is posted from cogDepot's storefront page; a " +
-    "model never holds one, and no tool here registers the want it would remove.",
+    "model never holds one. A want cogdepot_register_want left is ended the same way, by " +
+    "its owner from the notice, or by its expiry.",
   "POST /v1/wants/{id}/webhook-proof":
     "Proves a keyless webhook want by having cogDepot POST one challenge to the want's " +
-    "notify URL. It serves the keyless want flow excluded above, and the answer it checks " +
-    "is keyed with the webhook_key returned once at registration: a credential, not a fact.",
+    "notify URL. cogdepot_register_want (local stdio only) returns the webhook_key once and " +
+    "names this route; the call that proves the URL is left to whoever runs the endpoint, " +
+    "which is the only party that can answer the challenge it sends.",
   "POST /v1/account/contact/confirm":
     "Confirms the account's contact e-mail with the token from the link that PUT " +
     "/v1/account/contact mails to it. The confirmation is the mailbox owner's own act, made " +

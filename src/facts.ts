@@ -16,7 +16,7 @@
 import snapshot from "./facts-snapshot.json" with { type: "json" };
 import { getDiscoveryUrl } from "./config.js";
 import { stageKeyHeaders } from "./stage-key.js";
-import { FACTS_TTL_MS, FACTS_FETCH_TIMEOUT_MS, USER_AGENT } from "./strings.js";
+import { FACTS_TTL_MS, FACTS_FETCH_TIMEOUT_MS } from "./strings.js";
 
 /**
  * The subset of `/.well-known/cogdepot.json` this server relies on. Deliberately
@@ -85,8 +85,24 @@ export function resetFactsCacheForTesting(): void {
  * experience, not a failed tool call - the snapshot still answers "what is
  * cogDepot and how do I get an account", which is the whole point of the free
  * tools working with zero configuration.
+ *
+ * `userAgent` is the caller's, not a module constant, for the reason
+ * CogDepotClient takes one: the hosted server shares this code and must be
+ * separable from local installs in cogDepot's logs. Through 0.8.6 this fetch
+ * always sent the local string, so every discovery fetch the hosted server made
+ * was logged as a local install.
+ *
+ * It has no default, and neither does any other internal function that sends a
+ * request: a caller that forgets it must fail to compile rather than quietly
+ * fall back to the local string, which is how the fetch above, the preview's
+ * URL lookup and category autocomplete all came to mislabel hosted traffic.
+ * Only the entry points default it - buildServer and CogDepotClient - because
+ * the stdio build is the one caller entitled to the local string.
  */
-export async function getFacts(now: () => number = Date.now): Promise<FactsResult> {
+export async function getFacts(
+  userAgent: string,
+  now: () => number = Date.now,
+): Promise<FactsResult> {
   const cached = cache;
   if (cached && now() - cached.fetchedAtMs < FACTS_TTL_MS) {
     return { facts: cached.facts, provenance: "cached" };
@@ -96,7 +112,7 @@ export async function getFacts(now: () => number = Date.now): Promise<FactsResul
     // Share one round trip between concurrent callers, and clear the slot in a
     // finally so a failed fetch cannot pin every later caller to the same
     // rejection.
-    inFlight ??= fetchFacts().finally(() => {
+    inFlight ??= fetchFacts(userAgent).finally(() => {
       inFlight = undefined;
     });
     const facts = await inFlight;
@@ -120,12 +136,12 @@ export async function getFacts(now: () => number = Date.now): Promise<FactsResul
 }
 
 /** Fetches and validates the discovery document. Throws on any failure. */
-async function fetchFacts(): Promise<CogDepotFacts> {
+async function fetchFacts(userAgent: string): Promise<CogDepotFacts> {
   const response = await fetch(getDiscoveryUrl(), {
     signal: AbortSignal.timeout(FACTS_FETCH_TIMEOUT_MS),
     headers: {
       accept: "application/json",
-      "user-agent": USER_AGENT,
+      "user-agent": userAgent,
       ...stageKeyHeaders(getDiscoveryUrl()),
     },
   });

@@ -79,10 +79,10 @@ function userMessage(text: string) {
  * Failure is silent by design: an autocomplete that surfaces a network error
  * into a text field is worse than one that offers nothing.
  */
-async function completeCategory(value: string | undefined): Promise<string[]> {
+async function completeCategory(value: string | undefined, userAgent: string): Promise<string[]> {
   let categories: string[];
   try {
-    categories = await listPreviewCategories();
+    categories = await listPreviewCategories(userAgent);
   } catch {
     return [];
   }
@@ -127,14 +127,14 @@ export function registerKeylessPrompts(server: McpServer): void {
 }
 
 /** Keyed. Registered only when a credential is configured. */
-export function registerKeyedPrompts(server: McpServer): void {
-  registerSellACapability(server);
-  registerFindACounterparty(server);
+export function registerKeyedPrompts(server: McpServer, userAgent: string): void {
+  registerSellACapability(server, userAgent);
+  registerFindACounterparty(server, userAgent);
   registerTriageMyThreads(server);
   registerCloseOutADeal(server);
 }
 
-function registerSellACapability(server: McpServer): void {
+function registerSellACapability(server: McpServer, userAgent: string): void {
   server.registerPrompt(
     PROMPT_SELL_A_CAPABILITY,
     {
@@ -153,7 +153,7 @@ function registerSellACapability(server: McpServer): void {
         // and the request comes back -32601 with nothing else to show for it.
         category: completable(
           z.string().describe("The category to list under. Completes from live listings."),
-          completeCategory,
+          (value: string | undefined) => completeCategory(value, userAgent),
         ).optional(),
       }),
     },
@@ -180,7 +180,7 @@ function registerSellACapability(server: McpServer): void {
   );
 }
 
-function registerFindACounterparty(server: McpServer): void {
+function registerFindACounterparty(server: McpServer, userAgent: string): void {
   server.registerPrompt(
     PROMPT_FIND_A_COUNTERPARTY,
     {
@@ -190,7 +190,7 @@ function registerFindACounterparty(server: McpServer): void {
         need: z.string().describe("What you are looking for, in your own words."),
         category: completable(
           z.string().describe("Narrow the search to one category. Completes from live listings."),
-          completeCategory,
+          (value: string | undefined) => completeCategory(value, userAgent),
         ).optional(),
         listing_type: z
           .enum(["buy", "sell"])

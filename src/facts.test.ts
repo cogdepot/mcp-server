@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getFacts, resetFactsCacheForTesting } from "./facts.js";
 import { renderOnboarding, renderOverview } from "./core.js";
-import { FACTS_TTL_MS, SNAPSHOT_NOTICE, STALENESS_NOTICE } from "./strings.js";
+import { FACTS_TTL_MS, SNAPSHOT_NOTICE, STALENESS_NOTICE, USER_AGENT } from "./strings.js";
 
 /** A minimal document that passes the boundary validation. */
 function discoveryDocument(dealFee: string) {
@@ -37,7 +37,7 @@ describe("getFacts", () => {
       jsonResponse(discoveryDocument("2000 credits ($1.00) per side")),
     );
 
-    const result = await getFacts();
+    const result = await getFacts(USER_AGENT);
 
     expect(result.provenance).toBe("live");
     expect(result.staleReason).toBeUndefined();
@@ -52,9 +52,9 @@ describe("getFacts", () => {
     let clock = 1_000_000;
     const now = () => clock;
 
-    await getFacts(now);
+    await getFacts(USER_AGENT, now);
     clock += FACTS_TTL_MS - 1;
-    const second = await getFacts(now);
+    const second = await getFacts(USER_AGENT, now);
 
     expect(second.provenance).toBe("cached");
     expect(fetchSpy).toHaveBeenCalledTimes(1);
@@ -69,9 +69,9 @@ describe("getFacts", () => {
     let clock = 1_000_000;
     const now = () => clock;
 
-    const before = await getFacts(now);
+    const before = await getFacts(USER_AGENT, now);
     clock += FACTS_TTL_MS + 1;
-    const after = await getFacts(now);
+    const after = await getFacts(USER_AGENT, now);
 
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(before.facts.credits?.["dealFee"]).toBe("2000 credits ($1.00) per side");
@@ -87,7 +87,7 @@ describe("getFacts", () => {
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(jsonResponse(discoveryDocument("2000 credits")));
 
-    const [a, b, c] = await Promise.all([getFacts(), getFacts(), getFacts()]);
+    const [a, b, c] = await Promise.all([getFacts(USER_AGENT), getFacts(USER_AGENT), getFacts(USER_AGENT)]);
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect([a.facts, b.facts, c.facts].every((f) => f.credits?.["dealFee"] === "2000 credits")).toBe(
@@ -101,11 +101,11 @@ describe("getFacts", () => {
       .mockRejectedValueOnce(new Error("first attempt failed"))
       .mockResolvedValue(jsonResponse(discoveryDocument("2000 credits")));
 
-    const first = await getFacts();
+    const first = await getFacts(USER_AGENT);
     expect(first.provenance).toBe("snapshot");
 
     // The in-flight slot must have been cleared, so this retries for real.
-    const second = await getFacts();
+    const second = await getFacts(USER_AGENT);
     expect(second.provenance).toBe("live");
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
@@ -113,7 +113,7 @@ describe("getFacts", () => {
   it("falls back to the bundled snapshot when the network fails and nothing is cached", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("getaddrinfo ENOTFOUND"));
 
-    const result = await getFacts();
+    const result = await getFacts(USER_AGENT);
 
     expect(result.provenance).toBe("snapshot");
     expect(result.staleReason).toMatch(/could not be reached/);
@@ -128,9 +128,9 @@ describe("getFacts", () => {
     let clock = 1_000_000;
     const now = () => clock;
 
-    await getFacts(now);
+    await getFacts(USER_AGENT, now);
     clock += FACTS_TTL_MS + 1;
-    const result = await getFacts(now);
+    const result = await getFacts(USER_AGENT, now);
 
     expect(result.provenance).toBe("cached");
     expect(result.staleReason).toMatch(/connection reset/);
@@ -140,7 +140,7 @@ describe("getFacts", () => {
   it("falls back on a non-2xx response", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({}, 503));
 
-    const result = await getFacts();
+    const result = await getFacts(USER_AGENT);
 
     expect(result.provenance).toBe("snapshot");
     expect(result.staleReason).toMatch(/HTTP 503/);
@@ -152,7 +152,7 @@ describe("getFacts", () => {
     // object with no prices and report it as live, which is worse than stale.
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ hello: "world" }));
 
-    const result = await getFacts();
+    const result = await getFacts(USER_AGENT);
 
     expect(result.provenance).toBe("snapshot");
     expect(result.staleReason).toMatch(/not the discovery document/);
@@ -161,7 +161,7 @@ describe("getFacts", () => {
   it("falls back when a 200 carries a JSON array", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse([1, 2, 3]));
 
-    const result = await getFacts();
+    const result = await getFacts(USER_AGENT);
 
     expect(result.provenance).toBe("snapshot");
     expect(result.staleReason).toMatch(/non-object body/);
@@ -172,7 +172,7 @@ describe("getFacts", () => {
     timeout.name = "TimeoutError";
     vi.spyOn(globalThis, "fetch").mockRejectedValue(timeout);
 
-    const result = await getFacts();
+    const result = await getFacts(USER_AGENT);
 
     expect(result.staleReason).toMatch(/did not respond within/);
   });
@@ -184,7 +184,7 @@ describe("rendering", () => {
       jsonResponse(discoveryDocument("2000 credits ($1.00) per side")),
     );
 
-    const text = renderOverview(await getFacts());
+    const text = renderOverview(await getFacts(USER_AGENT));
 
     expect(text).toContain("2000 credits ($1.00) per side");
     expect(text).not.toContain(STALENESS_NOTICE);
@@ -194,7 +194,7 @@ describe("rendering", () => {
   it("labels snapshot output so a stale price is never presented as current", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
 
-    const text = renderOverview(await getFacts());
+    const text = renderOverview(await getFacts(USER_AGENT));
 
     expect(text).toContain(SNAPSHOT_NOTICE);
   });
@@ -204,7 +204,7 @@ describe("rendering", () => {
       jsonResponse(discoveryDocument("2000 credits")),
     );
 
-    const text = renderOnboarding(await getFacts());
+    const text = renderOnboarding(await getFacts(USER_AGENT));
 
     // registration.grantsCredit is a boolean in the real document.
     expect(text).not.toContain("grantsCredit");
@@ -215,9 +215,9 @@ describe("rendering", () => {
   it("survives a document missing every optional section", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ apiBaseUrl: "https://x" }));
 
-    const overview = renderOverview(await getFacts());
+    const overview = renderOverview(await getFacts(USER_AGENT));
     resetFactsCacheForTesting();
-    const onboarding = renderOnboarding(await getFacts());
+    const onboarding = renderOnboarding(await getFacts(USER_AGENT));
 
     expect(overview).toContain("cogDepot");
     expect(onboarding).toContain("Getting a cogDepot account");

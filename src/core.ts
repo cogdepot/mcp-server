@@ -18,6 +18,7 @@ import { registerResources } from "./resources.js";
 import { registerAccountTools } from "./tools-account.js";
 import { registerReputationTool } from "./tools-reputation.js";
 import { registerStatsTool } from "./tools-stats.js";
+import { registerWantTool, type Deployment } from "./tools-wants.js";
 import { registerDealTools, registerNegotiationTools } from "./tools-deals.js";
 import {
   registerListingDetailTool,
@@ -43,9 +44,10 @@ import {
 /**
  * Builds the server with every tool registered.
  *
- * The tool set varies by one thing only: whether a credential is configured.
- * Without one, the five keyless tools answer and nothing else is advertised,
- * because a tool that can only fail is worse than an absent one. The credential
+ * The tool set varies by whether a credential is configured. Without one, the
+ * five keyless tools answer and nothing else is advertised, because a tool that
+ * can only fail is worse than an absent one; the local stdio server adds a sixth,
+ * the keyless want (see `deployment` below). The credential
  * is either an API key (stdio's env var, the Phase 1 static header) or a relayed
  * OAuth access token (the remote OAuth path); both resolve to an account on the
  * cogDepot side, so the keyed tool set is identical either way.
@@ -62,24 +64,34 @@ import {
  *
  * `userAgent` names the deployment in cogDepot's request logs. It defaults to
  * the local install string and is overridden only by the hosted entrypoint,
- * which passes REMOTE_USER_AGENT - see remote.ts. It reaches both the
- * authenticated client and the three keyless tools that call out on their own.
+ * which passes REMOTE_USER_AGENT - see remote.ts. It reaches every request the
+ * server makes: the authenticated client, the keyless tools that call out on
+ * their own, and the discovery-document fetch behind discover and get_started.
+ *
+ * `deployment` is where this server runs, declared by its entrypoint. It
+ * decides one thing: whether cogdepot_register_want may register a want with
+ * no credential. cogDepot caps keyless wants per network address, so only the
+ * local stdio server, whose address is the agent's own, may; the hosted
+ * server's address is shared by every user. The default is "hosted", the safe
+ * side, so an entrypoint that does not declare itself local never sends a
+ * keyless want - stdio.ts passes "local".
  */
 export function buildServer(
   credential?: string | Credential,
   userAgent: string = USER_AGENT,
+  deployment: Deployment = "hosted",
 ): McpServer {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
 
   // Free and keyless: always registered, so the server is useful before anyone
   // has signed up. This is the zero-configuration demo path.
-  registerDiscover(server);
-  registerGetStarted(server);
+  registerDiscover(server, userAgent);
+  registerGetStarted(server, userAgent);
   // Documents rather than actions: what cogDepot is, what it costs, how to get
   // an account. Free, unauthenticated and genuinely read-only, which is the
   // whole admission criterion - see resources.ts for what is deliberately not
   // here and why the metered surface stays behind tools.
-  registerResources(server);
+  registerResources(server, userAgent);
   // Workflows rather than calls. User-initiated, so nothing here can spend on
   // its own; this one is keyless because deciding whether cogDepot is worth a
   // key is the question a user without one has.
@@ -106,6 +118,10 @@ export function buildServer(
   // client normalizes a blank credential to none, so hasKey is the single source
   // of truth for "is there something to authenticate with".
   const client = new CogDepotClient(credential, undefined, undefined, userAgent);
+  // Free, keyed or keyless by the source rule in tools-wants.ts: with a
+  // credential it sends it, without one only the local server offers it, and a
+  // hosted server with no credential does not register it at all.
+  registerWantTool(server, { client, userAgent, deployment });
   if (client.hasKey) {
     registerAccountTools(server, client);
     registerDealTools(server, client);
@@ -122,7 +138,7 @@ export function buildServer(
     // The keyed workflows, on the same rule as the keyed tools: a prompt whose
     // every step names a tool this server did not register reads as a feature
     // and behaves as a dead end.
-    registerKeyedPrompts(server);
+    registerKeyedPrompts(server, userAgent);
   }
 
   // Still absent, and this one is a real decision rather than an inherited one:
@@ -136,7 +152,7 @@ export function buildServer(
 }
 
 /** Free, keyless. The zero-configuration demo path. */
-function registerDiscover(server: McpServer): void {
+function registerDiscover(server: McpServer, userAgent: string): void {
   server.registerTool(
     TOOL_DISCOVER,
     {
@@ -152,14 +168,14 @@ function registerDiscover(server: McpServer): void {
       },
     },
     async () => {
-      const result = await getFacts();
+      const result = await getFacts(userAgent);
       return { content: [{ type: "text", text: renderOverview(result) }] };
     },
   );
 }
 
 /** Free, keyless. Answers "I have no account, what now". */
-function registerGetStarted(server: McpServer): void {
+function registerGetStarted(server: McpServer, userAgent: string): void {
   server.registerTool(
     TOOL_GET_STARTED,
     {
@@ -175,7 +191,7 @@ function registerGetStarted(server: McpServer): void {
       },
     },
     async () => {
-      const result = await getFacts();
+      const result = await getFacts(userAgent);
       return { content: [{ type: "text", text: renderOnboarding(result) }] };
     },
   );
