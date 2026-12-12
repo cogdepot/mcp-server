@@ -53,6 +53,7 @@ import {
   OAUTH_TOKEN_PATH,
   REMOTE_API_KEY_HEADER,
   REMOTE_BATCH_REFUSED,
+  REMOTE_LISTEN_REFUSED,
   REMOTE_MAX_BODY_BYTES,
   REMOTE_SIGN_IN_REQUIRED,
   REMOTE_USER_AGENT,
@@ -130,8 +131,10 @@ export function createRemoteHandler(): McpHttpHandler {
 
   if (!oauth) {
     // OAuth not configured: the Phase 1 static-header transport, unchanged.
-    return refuseBatches(
-      createMcpHandler((ctx) => buildServerForRequest(ctx.requestInfo), HANDLER_OPTIONS),
+    return refuseListen(
+      refuseBatches(
+        createMcpHandler((ctx) => buildServerForRequest(ctx.requestInfo), HANDLER_OPTIONS),
+      ),
     );
   }
 
@@ -149,8 +152,9 @@ export function createRemoteHandler(): McpHttpHandler {
     HANDLER_OPTIONS,
   );
   // Inside the gate, so the gate's own OAuth routes keep their form bodies, and a
-  // request with no token still reaches this check on its way to the keyless server.
-  return gateWithOAuth(refuseBatches(inner), oauth, createCognitoVerifier(oauth));
+  // request with no token still reaches these checks on its way to the keyless server.
+  // A sign-in-required deployment challenges an anonymous listen before it is refused.
+  return gateWithOAuth(refuseListen(refuseBatches(inner)), oauth, createCognitoVerifier(oauth));
 }
 
 /**
@@ -186,11 +190,78 @@ export function refuseBatches(inner: McpHttpHandler): McpHttpHandler {
   };
 }
 
-// Buffered JSON, never SSE. The Lambda + API Gateway deployment answers with a
-// single buffered response (API Gateway does not stream), so a modern exchange
-// must resolve to one JSON body rather than upgrading to an event stream. This is
+/**
+ * Answers a `subscriptions/listen` request with a JSON-RPC error before the SDK
+ * can open a stream for it.
+ *
+ * The SDK serves that one method as a long-lived event stream whatever the
+ * response mode is, and the Lambda + API Gateway deployment cannot hold one open:
+ * the Lambda adapter waits for the whole body, which never ends, so the invocation
+ * fails without answering. The answer is the error the SDK gives any method it
+ * does not know, in the in-band 200 a client opening a listen stream is built to
+ * read (a 4xx there may be taken for a transport failure).
+ *
+ * Only a request is refused - a single object with a string or number `id`, the
+ * only thing the SDK streams and the only id it echoes. Everything else goes to
+ * the inner handler untouched: a GET, a batch, a body that does not parse, a
+ * listen message with no usable id, another method. A body declared over the
+ * limit is not read, and one with no `content-length` is measured once read, so
+ * the header alone does not set the bound.
+ */
+export function refuseListen(inner: McpHttpHandler): McpHttpHandler {
+  return {
+    ...inner,
+    fetch: async (request, options) => {
+      const id = await listenRequestId(request);
+      if (id !== undefined) {
+        return jsonResponse(
+          {
+            jsonrpc: "2.0",
+            id,
+            error: { code: JSON_RPC_METHOD_NOT_FOUND, message: REMOTE_LISTEN_REFUSED },
+          },
+          200,
+        );
+      }
+      return inner.fetch(request, options);
+    },
+  };
+}
+
+/**
+ * The `id` of a `subscriptions/listen` request, or undefined when the request is
+ * anything else (see refuseListen for what counts). Reads a clone, so the inner
+ * handler still gets the body.
+ */
+async function listenRequestId(request: Request): Promise<string | number | undefined> {
+  if (request.method !== "POST") return undefined;
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (declared > REMOTE_MAX_BODY_BYTES) return undefined;
+  const text = await request.clone().text();
+  if (Buffer.byteLength(text) > REMOTE_MAX_BODY_BYTES) return undefined;
+  let message: unknown;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    // Not JSON: nothing to refuse here, and the SDK has its own answer for it.
+    return undefined;
+  }
+  if (typeof message !== "object" || message === null || Array.isArray(message)) return undefined;
+  const { method, id } = message as Record<string, unknown>;
+  if (method !== "subscriptions/listen") return undefined;
+  return typeof id === "string" || typeof id === "number" ? id : undefined;
+}
+
+// Buffered JSON. The Lambda + API Gateway deployment answers with a single
+// buffered response (API Gateway does not stream), so a modern exchange must
+// resolve to one JSON body rather than upgrading to an event stream. 'json' mode
+// covers every modern exchange except `subscriptions/listen`, which the SDK always
+// streams and which refuseListen answers first. (The SDK's legacy leg, for
+// 2025-era clients, ignores this option and frames its one response as an event
+// stream that closes once the response is written, so it still buffers.) This is
 // lossless for this server: its tools return a single result and emit no mid-call
-// progress or logging notifications, which are the only thing 'json' mode drops.
+// progress or logging notifications, which are the only other thing 'json' mode
+// drops.
 const HANDLER_OPTIONS = {
   responseMode: "json",
   maxRequestBodySize: REMOTE_MAX_BODY_BYTES,
@@ -198,6 +269,9 @@ const HANDLER_OPTIONS = {
 
 /** The JSON-RPC 2.0 error code for a request that is not a valid request object. */
 const JSON_RPC_INVALID_REQUEST = -32600;
+
+/** The JSON-RPC 2.0 error code for a method the server does not offer. */
+const JSON_RPC_METHOD_NOT_FOUND = -32601;
 
 /** The minimal verifier the gate needs; *createCognitoVerifier* satisfies it. */
 interface AccessTokenVerifier {

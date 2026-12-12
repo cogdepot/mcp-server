@@ -35,6 +35,9 @@ export const REMOTE_MAX_BODY_BYTES = 128 * 1024;
 export const REMOTE_BATCH_REFUSED =
   "JSON-RPC batches are not accepted. Send one request per POST.";
 
+export const REMOTE_LISTEN_REFUSED =
+  "This server answers every request with one JSON response and cannot hold a notification stream open.";
+
 /**
  * The User-Agent every outbound request from this package carries.
  *
