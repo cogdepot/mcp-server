@@ -8,6 +8,7 @@ import {
   createRemoteHandler,
   gateWithOAuth,
   refuseBatches,
+  refuseListen,
 } from "./remote.js";
 import { resetFactsCacheForTesting } from "./facts.js";
 import { resetApiBaseUrlForTesting } from "./config.js";
@@ -16,6 +17,7 @@ import {
   OAUTH_PROTECTED_RESOURCE_PATH,
   REMOTE_API_KEY_HEADER,
   REMOTE_BATCH_REFUSED,
+  REMOTE_LISTEN_REFUSED,
   REMOTE_MAX_BODY_BYTES,
   TOOL_GET_ACCOUNT,
   TOOL_DISCOVER,
@@ -285,6 +287,242 @@ describe("what the handler refuses to read", () => {
     const response = await createRemoteHandler().fetch(post(initialize("\u{1F600}".repeat(10_000))));
 
     expect(response.status).toBe(200);
+  });
+
+  describe("a subscriptions/listen request", () => {
+    // The SDK answers this one method with an event stream whatever the response
+    // mode is, and the deployment behind API Gateway cannot hold one open.
+    const listenMeta = {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {},
+      "io.modelcontextprotocol/clientInfo": { name: "t", version: "0" },
+    };
+
+    // Every part is load-bearing: with a header or a _meta field missing, or no
+    // notifications filter, the SDK answers quickly with an error and the test
+    // would prove nothing about the stream.
+    const listenMessage = (overrides: Record<string, unknown> = {}) => ({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "subscriptions/listen",
+      params: { notifications: { toolsListChanged: true }, _meta: listenMeta },
+      ...overrides,
+    });
+
+    const listenRequest = (
+      message: unknown = listenMessage(),
+      headers: Record<string, string> = {},
+    ) =>
+      new Request("http://localhost/", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2026-07-28",
+          "mcp-method": "subscriptions/listen",
+          ...headers,
+        },
+        body: typeof message === "string" ? message : JSON.stringify(message),
+      });
+
+    const refusal = (id: unknown) => ({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: REMOTE_LISTEN_REFUSED },
+    });
+
+    /**
+     * Asserts the one-JSON-body refusal. The content type is checked first: on a
+     * tree that streams, it is `text/event-stream`, so a failure is immediate
+     * rather than a wait on a stream that never ends. A body that was not read
+     * is cancelled so a failing run leaves no stream or keepalive timer open.
+     */
+    async function expectListenRefused(response: Response, id: unknown = 1) {
+      let bodyTaken = false;
+      try {
+        expect(response.headers.get("content-type") ?? "").toMatch(/^application\/json/);
+        expect(response.status).toBe(200);
+        bodyTaken = true;
+        expect(await response.json()).toEqual(refusal(id));
+      } finally {
+        if (!bodyTaken) await response.body?.cancel();
+      }
+    }
+
+    function stubOAuthEnv() {
+      vi.stubEnv("COGDEPOT_OAUTH_ISSUER", "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_x");
+      vi.stubEnv("COGDEPOT_OAUTH_CLIENT_ID", "client");
+      vi.stubEnv("COGDEPOT_OAUTH_RESOURCE", "https://mcp.cogdepot.com/");
+    }
+
+    it("is answered with a JSON-RPC error instead of a stream, and no tool runs", async () => {
+      const outbound = vi.mocked(globalThis.fetch);
+      outbound.mockClear();
+
+      await expectListenRefused(await createRemoteHandler().fetch(listenRequest()));
+
+      expect(outbound).not.toHaveBeenCalled();
+    });
+
+    it("is answered the same way in OAuth mode, from a caller with no token", async () => {
+      const outbound = vi.mocked(globalThis.fetch);
+      outbound.mockClear();
+      stubOAuthEnv();
+      try {
+        await expectListenRefused(await createRemoteHandler().fetch(listenRequest()));
+      } finally {
+        vi.unstubAllEnvs();
+      }
+
+      expect(outbound).not.toHaveBeenCalled();
+    });
+
+    it("still gets the sign-in challenge, not the refusal, where sign-in is required", async () => {
+      // Pins refuseListen inside the gate: an anonymous caller learns nothing
+      // from this server but the challenge.
+      stubOAuthEnv();
+      vi.stubEnv("COGDEPOT_OAUTH_REQUIRE_SIGN_IN", "true");
+      try {
+        const response = await createRemoteHandler().fetch(listenRequest());
+
+        expect(response.status).toBe(401);
+        expect(((await response.json()) as Record<string, unknown>)["error"]).toBe("sign_in_required");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("is refused with the code the SDK gives a method it does not know", async () => {
+      // The SDK's own answer to an unknown method is the model for the code. The
+      // header must agree with the body here, or the SDK answers its 400 header
+      // mismatch instead. Its HTTP status is a 404; this refusal is a 200 on
+      // purpose, since a client opening a listen stream is built to read an in-band
+      // answer (the SDK's own listen refusals are 200s too).
+      const unknown = await createRemoteHandler().fetch(
+        listenRequest(listenMessage({ method: "no/such-method" }), { "mcp-method": "no/such-method" }),
+      );
+      const sdkAnswer = (await unknown.json()) as { error: { code: number } };
+
+      // The refusal's code is the one `refusal` carries, so this is the pin that
+      // the two are the same code.
+      expect(sdkAnswer.error.code).toBe(refusal(1).error.code);
+      await expectListenRefused(await createRemoteHandler().fetch(listenRequest()));
+    });
+
+    describe("refuseListen", () => {
+      /** A stand-in inner handler that records each request it is handed, body included. */
+      function recordingInner() {
+        const seen: Array<{ method: string; body: string }> = [];
+        const handler = {
+          fetch: async (request: Request) => {
+            seen.push({ method: request.method, body: await request.text() });
+            return new Response(null, { status: 204 });
+          },
+        } as unknown as McpHttpHandler;
+        return { handler, seen };
+      }
+
+      const reachesInner = (name: string, request: () => Request, body: string) =>
+        it(`hands ${name} to the inner handler untouched`, async () => {
+          const { handler, seen } = recordingInner();
+
+          const response = await refuseListen(handler).fetch(request());
+
+          expect(response.status).toBe(204);
+          expect(seen).toEqual([{ method: request().method, body }]);
+        });
+
+      const bodyOf = (message: unknown) => JSON.stringify(message);
+
+      reachesInner("a GET", () => new Request("http://localhost/"), "");
+      reachesInner("a body that does not parse", () => listenRequest("not json"), "not json");
+      reachesInner("an array", () => listenRequest([listenMessage()]), bodyOf([listenMessage()]));
+      reachesInner("a JSON string", () => listenRequest('"subscriptions/listen"'), '"subscriptions/listen"');
+      reachesInner("a JSON null", () => listenRequest("null"), "null");
+      reachesInner(
+        "a different method",
+        () => listenRequest(listenMessage({ method: "tools/list" })),
+        bodyOf(listenMessage({ method: "tools/list" })),
+      );
+      reachesInner(
+        "a method that is not a string",
+        () => listenRequest(listenMessage({ method: 7 })),
+        bodyOf(listenMessage({ method: 7 })),
+      );
+      reachesInner(
+        "a listen message with no id, which is a notification the SDK does not stream",
+        () => listenRequest(listenMessage({ id: undefined })),
+        bodyOf(listenMessage({ id: undefined })),
+      );
+      reachesInner(
+        "a listen message with an object id",
+        () => listenRequest(listenMessage({ id: { n: 1 } })),
+        bodyOf(listenMessage({ id: { n: 1 } })),
+      );
+      reachesInner(
+        "a listen message with a null id",
+        () => listenRequest(listenMessage({ id: null })),
+        bodyOf(listenMessage({ id: null })),
+      );
+
+      it("hands over a listen body over the limit that sent no content-length", async () => {
+        // A missing header reads as 0, so the header alone cannot hold the bound:
+        // the body is measured once read.
+        const oversized = bodyOf(
+          listenMessage({ params: { padding: "x".repeat(REMOTE_MAX_BODY_BYTES) } }),
+        );
+        const request = listenRequest(oversized);
+        expect(request.headers.get("content-length")).toBeNull();
+        const { handler, seen } = recordingInner();
+
+        const response = await refuseListen(handler).fetch(request);
+
+        expect(response.status).toBe(204);
+        expect(seen).toEqual([{ method: "POST", body: oversized }]);
+      });
+
+      it("measures the limit in bytes, not characters", async () => {
+        // Fewer characters than the limit, more bytes than it.
+        const oversized = bodyOf(
+          listenMessage({ params: { padding: "\u{1F600}".repeat(REMOTE_MAX_BODY_BYTES / 4) } }),
+        );
+        expect(oversized.length).toBeLessThan(REMOTE_MAX_BODY_BYTES);
+        const { handler, seen } = recordingInner();
+
+        const response = await refuseListen(handler).fetch(listenRequest(oversized));
+
+        expect(response.status).toBe(204);
+        expect(seen).toHaveLength(1);
+      });
+
+      it("hands over a listen body declared over the limit without reading it", async () => {
+        const request = listenRequest(listenMessage(), {
+          "content-length": String(10 * 1024 * 1024),
+        });
+        const read = vi.spyOn(request, "clone");
+        const { handler, seen } = recordingInner();
+
+        const response = await refuseListen(handler).fetch(request);
+
+        expect(response.status).toBe(204);
+        expect(read).not.toHaveBeenCalled();
+        expect(seen).toHaveLength(1);
+      });
+
+      it.each([
+        ["a number", 7],
+        ["a string", "abc"],
+      ])("refuses a listen message whose id is %s and echoes it", async (_, id) => {
+        const { handler, seen } = recordingInner();
+
+        await expectListenRefused(
+          await refuseListen(handler).fetch(listenRequest(listenMessage({ id }))),
+          id,
+        );
+
+        expect(seen).toHaveLength(0);
+      });
+    });
   });
 });
 

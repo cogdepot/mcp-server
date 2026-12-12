@@ -387,7 +387,9 @@ core; the transport, and where the credential comes from, are the only
 differences. A request with no credential still answers the keyless discovery
 tools, exactly as the stdio build does, unless the deployment requires sign-in
 (below). Each POST carries one message: a JSON-RPC
-batch is refused with a `400`, and a body over 128 KiB with a `413`.
+batch is refused with a `400`, and a body over 128 KiB with a `413`. A
+`subscriptions/listen` request is answered with a JSON-RPC `-32601` error (in a
+`200` response), because the deployment cannot hold a stream open.
 
 It serves in one of two modes, chosen once at startup by whether the
 `COGDEPOT_OAUTH_*` environment is set:

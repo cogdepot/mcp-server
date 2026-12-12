@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.1 - 2026-12-12
+
+No tool, prompt or resource was added or removed, and no tool behaves differently.
+What changed is how the hosted server answers one request that no tool uses.
+
+### Fixed
+
+- **The hosted server answers `subscriptions/listen` with an error, not a stream.**
+  The request asks the server to hold a notification stream open, and the hosted
+  deployment cannot: behind API Gateway it answers each request with one buffered
+  response, so this request failed with a `500` and a client retried it. The
+  server now answers it at once with a JSON-RPC `-32601` error (method not
+  found), in a `200` response, the form a client opening a stream is built to
+  read. Every other request is answered as before. The local stdio server is
+  unchanged.
+
 ## 0.9.0 - 2026-12-05
 
 Additive: one new tool, `cogdepot_register_want`, and the hosted server's
