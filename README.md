@@ -860,7 +860,7 @@ are not redundant - each is read by something different:
 | `package.json` | `version` | npm |
 | `package-lock.json` | `version`, `packages[""].version` | `npm ci` |
 | `server.json` | `version`, `packages[0].version` | the MCP registry |
-| `src/strings.ts` | `SERVER_VERSION` | an MCP client, over the protocol in `serverInfo` |
+| `src/strings.ts` | `SERVER_VERSION` | an MCP client, over the protocol in `serverInfo`, and the hosted server's card at `/server-card` |
 
 Nothing reconciles them on its own, so a hand bump updates the ones the bumper
 remembers. Both directions have already cost a release: `SERVER_VERSION` sat at

@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 - 2026-12-13
+
+Additive for the hosted server: Claude and ChatGPT can sign in by their published
+identities through the OAuth relay's own callback, and the server answers its MCP
+server card and `robots.txt`. No tool, prompt or resource was added or removed,
+and no tool behaves differently, so the local stdio server is unchanged apart
+from the version it reports.
 
 ### Added
 
@@ -15,7 +21,8 @@
   `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID` (a public PKCE app client in the user pool)
   and a state key (`COGDEPOT_OAUTH_STATE_KEY` locally, or the SSM SecureString
   `COGDEPOT_OAUTH_STATE_KEY_PARAM` names on the hosted server, behind the new
-  `OAuthStateKey` stack switch). Then:
+  `OAuthStateKey` stack switch, which the deploy workflow now sets on both
+  stages). Then:
   - `/oauth/authorize` checks the app's redirect against its pinned list and
     requires a code flow with S256 PKCE, refusing anything else in place, and
     builds the query it sends Cognito from a fixed set of parameters: the
