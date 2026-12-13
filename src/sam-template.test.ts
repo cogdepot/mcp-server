@@ -143,3 +143,22 @@ describe("the OAuth relay's state key", () => {
     expect(TEMPLATE).not.toMatch(/COGDEPOT_OAUTH_STATE_KEY:/);
   });
 });
+
+describe("the deploy workflow turns the relay's state key switch on", () => {
+  const WORKFLOW = readFileSync(".github/workflows/deploy.yml", "utf8").replace(/\r\n/g, "\n");
+
+  it("passes OAuthStateKey=enabled in both jobs, dropping any carried-forward value first", () => {
+    // Nothing else sets it, and a carried "disabled" would otherwise win.
+    const drop = "grep -v '^OAuthStateKey='";
+    const set = 'OVERRIDES+=("OAuthStateKey=enabled")';
+    expect(WORKFLOW.split(set)).toHaveLength(3);
+    expect(WORKFLOW.split(drop)).toHaveLength(3);
+    const jobs = WORKFLOW.split(/\n {2}(?=staging:|production:)/).slice(1);
+    expect(jobs.map((job) => job.slice(0, job.indexOf(":")))).toEqual(["staging", "production"]);
+    for (const job of jobs) {
+      expect(job.indexOf(drop), job.slice(0, 12)).toBeGreaterThan(-1);
+      expect(job.indexOf(drop)).toBeLessThan(job.indexOf(set));
+      expect(job.indexOf(set)).toBeLessThan(job.indexOf("aws cloudformation deploy"));
+    }
+  });
+});

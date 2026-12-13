@@ -93,7 +93,8 @@ jobs:
             --output-template-file "infra/sam/.packaged-staging.yaml"
 
           # Parameters come from the stack itself rather than from this file,
-          # except OAuthPublicClientId, read from SSM below. Two reasons: they
+          # except OAuthPublicClientId, read from SSM below, and OAuthStateKey,
+          # always enabled. Two reasons: they
           # include an ACM ARN, a Cognito issuer and an app-client id, none of
           # which belong in a public repository; and a deploy should not be able
           # to silently change configuration it was not asked to change. One
@@ -124,6 +125,13 @@ jobs:
           else
             echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
           fi
+
+          # The relay's state key switch, always on, replacing any carried value.
+          # It attaches the state-key read policy and names the SecureString;
+          # relay mode itself stays off unless the function also has a public
+          # client id and reads a real key, so this turns nothing on alone.
+          mapfile -t OVERRIDES < <(printf '%s\n' "${OVERRIDES[@]}" | grep -v '^OAuthStateKey=' || true)
+          OVERRIDES+=("OAuthStateKey=enabled")
 
           aws cloudformation deploy \
             --template-file "infra/sam/.packaged-staging.yaml" \
@@ -198,6 +206,13 @@ jobs:
           else
             echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
           fi
+
+          # The relay's state key switch, always on, replacing any carried value.
+          # It attaches the state-key read policy and names the SecureString;
+          # relay mode itself stays off unless the function also has a public
+          # client id and reads a real key, so this turns nothing on alone.
+          mapfile -t OVERRIDES < <(printf '%s\n' "${OVERRIDES[@]}" | grep -v '^OAuthStateKey=' || true)
+          OVERRIDES+=("OAuthStateKey=enabled")
 
           aws cloudformation deploy \
             --template-file "infra/sam/.packaged-production.yaml" \

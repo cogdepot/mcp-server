@@ -635,10 +635,12 @@ Before it is enabled, the cogDepot repository's Terraform must create that polic
 is encrypted under), allow the same in the function's permissions boundary, and
 let the deploy role attach it; the operator must also write the 64-character key
 into the parameter, which Terraform creates holding a placeholder. Enabled too
-early, the role update is denied and the deploy rolls back. The deploy workflow
-never sets it, so it is turned on with `OAuthStateKey=enabled` in the manual
-deploy below; like the other parameters, the value then carries over from deploy
-to deploy.
+early, the role update is denied and the deploy rolls back. Those prerequisites
+are now in place on both stages, so **`deploy.yml` passes `OAuthStateKey=enabled`
+on every deploy, in both jobs**, replacing any value carried over from the stack.
+That is safe because the switch only attaches the read policy and names the
+parameter: relay mode stays off unless the function also has a public client id
+and reads a real key. The manual deploy below sets it the same way.
 
 **To deploy by hand** - a first-time stack, or a release whose deploy job failed
 - the same three steps run locally. Check what is live first:
@@ -673,7 +675,7 @@ aws cloudformation describe-stacks --stack-name cogdepot-mcp-production --query 
 ```
 
 ```bash
-aws cloudformation deploy --template-file infra/sam/.packaged-production.yaml --stack-name cogdepot-mcp-production --capabilities CAPABILITY_IAM --parameter-overrides Stage=production DomainName=mcp.cogdepot.com ApiBaseUrl=https://api.cogdepot.com CertificateArn=<from the table above> OAuthIssuer=<from the table above> OAuthClientId=<from the table above> OAuthResource=https://mcp.cogdepot.com "OAuthScopes=<from the table above>" OAuthPublicClientId=<from the table above, or the SSM parameter> OAuthStateKey=<from the table above, or disabled if it has no row>
+aws cloudformation deploy --template-file infra/sam/.packaged-production.yaml --stack-name cogdepot-mcp-production --capabilities CAPABILITY_IAM --parameter-overrides Stage=production DomainName=mcp.cogdepot.com ApiBaseUrl=https://api.cogdepot.com CertificateArn=<from the table above> OAuthIssuer=<from the table above> OAuthClientId=<from the table above> OAuthResource=https://mcp.cogdepot.com "OAuthScopes=<from the table above>" OAuthPublicClientId=<from the table above, or the SSM parameter> OAuthStateKey=enabled
 ```
 
 Staging is the same three commands with `staging` for `production`,
