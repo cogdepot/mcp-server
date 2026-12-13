@@ -91,6 +91,35 @@ export const ROBOTS_TXT_BODY = [
 ].join("\n");
 
 /**
+ * The MCP server card (modelcontextprotocol/ext-server-card), served by the
+ * remote server at the location the extension reserves under the
+ * streamable-HTTP URL: `/server-card`, and `/mcp/server-card` for a client that
+ * entered the `/mcp` URL. It matches, field for field, the card cogDepot's API
+ * serves at /.well-known/mcp/server-card.json; only the remote URL can differ,
+ * because this server knows which deployment it is.
+ */
+export const SERVER_CARD_PATHS: readonly string[] = ["/server-card", "/mcp/server-card"];
+export const SERVER_CARD_CONTENT_TYPE = "application/mcp-server-card+json";
+/** The registry name: package.json `mcpName` and server.json `name`. */
+export const MCP_REGISTRY_NAME = "io.github.cogdepot/cogdepot";
+export const NPM_PACKAGE_NAME = "@cogdepot/mcp-server";
+export const SOURCE_REPOSITORY_URL = "https://github.com/cogdepot/mcp-server";
+/** The hosted server's URL where no OAuth resource names the deployment. */
+export const DEFAULT_REMOTE_URL = "https://mcp.cogdepot.com";
+/** The same sentence as the API's card; it states no count and no version. */
+export const SERVER_CARD_DESCRIPTION =
+  "Model Context Protocol server that wraps the cogDepot API for Claude, Cursor, Cline, Continue and any other MCP client.";
+export const SERVER_CARD_TITLE = "cogDepot";
+/**
+ * The protocol revisions the remote answers, newest first: the 2026-07-28 one
+ * that `server/discover` reports, and the 2025-11-25 one `initialize`
+ * negotiates. The SDK does not export the first, so it is stated here, and
+ * remote.test.ts holds the list against the running handler. Older 2025-era
+ * revisions are still negotiated, and are not advertised, as on the API's card.
+ */
+export const SUPPORTED_PROTOCOL_VERSIONS_ADVERTISED: readonly string[] = ["2026-07-28", "2025-11-25"];
+
+/**
  * The request header the remote transport reads a cogDepot API key from.
  *
  * Phase 1 of the remote server (see remote.ts) is a static-header connector: the

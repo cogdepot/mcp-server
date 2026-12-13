@@ -90,9 +90,20 @@ import {
   REMOTE_MAX_BODY_BYTES,
   REMOTE_SIGN_IN_REQUIRED,
   REMOTE_USER_AGENT,
+  DEFAULT_REMOTE_URL,
+  MCP_REGISTRY_NAME,
+  NPM_PACKAGE_NAME,
   ROBOTS_TXT_BODY,
   ROBOTS_TXT_CONTENT_TYPE,
   ROBOTS_TXT_PATH,
+  SERVER_CARD_CONTENT_TYPE,
+  SERVER_CARD_DESCRIPTION,
+  SERVER_CARD_PATHS,
+  SERVER_CARD_TITLE,
+  SERVER_VERSION,
+  SITE_URL,
+  SOURCE_REPOSITORY_URL,
+  SUPPORTED_PROTOCOL_VERSIONS_ADVERTISED,
 } from "./strings.js";
 
 /**
@@ -204,12 +215,15 @@ export function createRemoteHandler(): McpHttpHandler {
 
   if (!oauth) {
     // OAuth not configured: the Phase 1 static-header transport, unchanged.
-    return serveRobotsTxt(
-      refuseListen(
-        refuseBatches(
-          createMcpHandler((ctx) => buildServerForRequest(ctx.requestInfo), HANDLER_OPTIONS),
+    return serveServerCard(
+      serveRobotsTxt(
+        refuseListen(
+          refuseBatches(
+            createMcpHandler((ctx) => buildServerForRequest(ctx.requestInfo), HANDLER_OPTIONS),
+          ),
         ),
       ),
+      DEFAULT_REMOTE_URL,
     );
   }
 
@@ -226,8 +240,13 @@ export function createRemoteHandler(): McpHttpHandler {
   // request with no token still reaches these checks on its way to the keyless server.
   // A sign-in-required deployment challenges an anonymous listen before it is refused.
   // robots.txt sits outside the gate: the file is public, so no token is asked for it.
-  return serveRobotsTxt(
-    gateWithOAuth(refuseListen(refuseBatches(inner)), oauth, createCognitoVerifier(oauth)),
+  // The card names this deployment by its configured resource, the URL a user
+  // enters, never by the request's Host.
+  return serveServerCard(
+    serveRobotsTxt(
+      gateWithOAuth(refuseListen(refuseBatches(inner)), oauth, createCognitoVerifier(oauth)),
+    ),
+    oauth.resource,
   );
 }
 
@@ -383,6 +402,57 @@ export interface RelayOptions {
   readonly stateKey?: () => string | undefined;
   readonly assertionKeys?: (client: AssertingClient) => JWTVerifyGetKey;
   readonly nowSeconds?: () => number;
+}
+
+/**
+ * The MCP server card for the deployment at `remoteUrl`, as the API's card
+ * states it: registry name, the package version (SERVER_VERSION, which
+ * `npm run version:check` keeps equal to package.json), the remote with the
+ * protocol revisions it answers, and the npm package.
+ */
+export function serverCard(remoteUrl: string): Record<string, unknown> {
+  return {
+    name: MCP_REGISTRY_NAME,
+    version: SERVER_VERSION,
+    title: SERVER_CARD_TITLE,
+    description: SERVER_CARD_DESCRIPTION,
+    websiteUrl: `${SITE_URL}/docs/machine-discovery`,
+    repository: { url: SOURCE_REPOSITORY_URL, source: "github" },
+    remotes: [
+      {
+        type: "streamable-http",
+        url: remoteUrl,
+        supportedProtocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS_ADVERTISED],
+      },
+    ],
+    packages: [{ registryType: "npm", identifier: NPM_PACKAGE_NAME, version: SERVER_VERSION }],
+  };
+}
+
+/**
+ * Answers `GET` and `HEAD` on the server card's paths with the card, and hands
+ * every other request to the inner handler.
+ *
+ * Outside the OAuth gate, like robots.txt, so a deployment that requires sign-in
+ * serves it without a token: it is public data with no credential behind it,
+ * which is also why any origin may read it (a browser-based MCP client
+ * discovering the server can fetch it). A POST to the path is an MCP message.
+ */
+export function serveServerCard(inner: McpHttpHandler, remoteUrl: string): McpHttpHandler {
+  const body = JSON.stringify(serverCard(remoteUrl), null, 2);
+  return {
+    ...inner,
+    fetch: async (request, options) => {
+      const isRead = request.method === "GET" || request.method === "HEAD";
+      if (isRead && SERVER_CARD_PATHS.includes(new URL(request.url).pathname)) {
+        return new Response(request.method === "HEAD" ? null : body, {
+          status: 200,
+          headers: { "content-type": SERVER_CARD_CONTENT_TYPE, "access-control-allow-origin": "*" },
+        });
+      }
+      return inner.fetch(request, options);
+    },
+  };
 }
 
 /** The minimal verifier the gate needs; *createCognitoVerifier* satisfies it. */

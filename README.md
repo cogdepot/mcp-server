@@ -505,7 +505,16 @@ and the lists change only with a deploy. The stdio build keeps the SDK's
 `text/plain` file, `User-agent: *` and `Allow: /` and never a `Disallow`, whose
 comments name the agent catalog and `llms.txt`, in both modes and without a token
 even where sign-in is required. A `POST` to `/robots.txt` is an MCP message like
-any other.
+any other. `GET` and `HEAD /server-card` and `/mcp/server-card`, the location the
+MCP server-card extension reserves under the streamable-HTTP URL, answer the
+server card as `application/mcp-server-card+json` with
+`Access-Control-Allow-Origin: *`, the same way and without a token: the same card
+the cogDepot API serves at `/.well-known/mcp/server-card.json`, with `version` the
+package version (`npm run bump` moves it with the others), the remote's URL the
+deployment's configured OAuth resource (`https://mcp.cogdepot.com` without one),
+and `supportedProtocolVersions` the 2026-07-28 revision `server/discover` reports
+and the 2025-11-25 one `initialize` negotiates; a test holds both against the
+running handler.
 
 It serves in one of two modes, chosen once at startup by whether the
 `COGDEPOT_OAUTH_*` environment is set:

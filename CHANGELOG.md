@@ -52,6 +52,14 @@
   id from SSM `/cogdepot/<stage>/cognito_agent_public_client_id` and keeps the
   stack's value when it cannot; `/oauth/callback` has its own 10 rps route
   bucket.
+- **The hosted server answers its MCP server card.** `GET` and `HEAD`
+  `/server-card` and `/mcp/server-card`, where the server-card extension says to
+  look, answered `405`. They now answer the same card the cogDepot API serves at
+  `/.well-known/mcp/server-card.json`, as `application/mcp-server-card+json` with
+  `Access-Control-Allow-Origin: *` and no token needed: registry name, `version`
+  equal to the package version, the remote (this deployment's URL) with the
+  protocol revisions it answers, `2026-07-28` and `2025-11-25`, and the npm
+  package. A `POST` to those paths is still an MCP message.
 
 ### Fixed
 

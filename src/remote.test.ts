@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair, type JWTVerifyGetKey } from "jose";
 import { Client } from "@modelcontextprotocol/client";
@@ -16,6 +18,7 @@ import {
   refuseBatches,
   refuseListen,
   serveRobotsTxt,
+  serveServerCard,
   withoutListChanged,
 } from "./remote.js";
 import { buildServer } from "./core.js";
@@ -441,6 +444,180 @@ describe("robots.txt", () => {
       "GET /ROBOTS.TXT",
       "DELETE /robots.txt",
     ]);
+  });
+});
+
+describe("the MCP server card", () => {
+  const PKG = JSON.parse(readFileSync("package.json", "utf8")) as {
+    name: string;
+    version: string;
+    mcpName: string;
+    repository: { url: string };
+  };
+  const SERVER_JSON = JSON.parse(readFileSync("server.json", "utf8")) as { name: string };
+  const card = (handler: McpHttpHandler, path = "/server-card", method = "GET") =>
+    handler.fetch(new Request(`https://mcp.cogdepot.com${path}`, { method }));
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** One JSON-RPC result from the running handler, plain or event-stream framed. */
+  async function rpc(handler: McpHttpHandler, method: string, params: unknown, headers: Record<string, string> = {}) {
+    const response = await handler.fetch(
+      new Request("https://mcp.cogdepot.com/", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      }),
+    );
+    const text = await response.text();
+    const json = text.trimStart().startsWith("{") ? text : (/^data: (.+)$/m.exec(text)?.[1] ?? "");
+    return (JSON.parse(json) as { result: Record<string, unknown> }).result;
+  }
+
+  it("is the API's card, naming the hosted server, served as a server card any origin may read", async () => {
+    const response = await card(createRemoteHandler());
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/mcp-server-card+json");
+    expect(response.headers.get("access-control-allow-origin")).toBe("*");
+    expect(await response.json()).toEqual({
+      name: "io.github.cogdepot/cogdepot",
+      version: PKG.version,
+      title: "cogDepot",
+      description:
+        "Model Context Protocol server that wraps the cogDepot API for Claude, Cursor, Cline, Continue and any other MCP client.",
+      websiteUrl: "https://cogdepot.com/docs/machine-discovery",
+      repository: { url: "https://github.com/cogdepot/mcp-server", source: "github" },
+      remotes: [
+        {
+          type: "streamable-http",
+          url: "https://mcp.cogdepot.com",
+          supportedProtocolVersions: ["2026-07-28", "2025-11-25"],
+        },
+      ],
+      packages: [{ registryType: "npm", identifier: "@cogdepot/mcp-server", version: PKG.version }],
+    });
+  });
+
+  it("agrees with the package, the registry entry and what server/discover and initialize report", async () => {
+    const handler = createRemoteHandler();
+    const served = (await (await card(handler)).json()) as {
+      name: string;
+      version: string;
+      repository: { url: string };
+      remotes: Array<{ supportedProtocolVersions: string[] }>;
+      packages: Array<{ identifier: string; version: string }>;
+    };
+    const discover = await rpc(
+      handler,
+      "server/discover",
+      {
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientInfo": { name: "card-test", version: "0" },
+          "io.modelcontextprotocol/clientCapabilities": {},
+        },
+      },
+      { "mcp-protocol-version": "2026-07-28", "mcp-method": "server/discover" },
+    );
+    const serverInfo = (discover["_meta"] as Record<string, { name: string; version: string }>)[
+      "io.modelcontextprotocol/serverInfo"
+    ];
+    const advertised = served.remotes[0]?.supportedProtocolVersions ?? [];
+    const legacy = advertised.filter((version) => !(discover["supportedVersions"] as string[]).includes(version));
+
+    // The version is the one the running server reports, and the package's.
+    expect(served.version).toBe(serverInfo?.version);
+    expect(served.packages[0]?.version).toBe(serverInfo?.version);
+    // The card names the registry entry; the protocol's server name is its last segment.
+    expect(served.name).toBe(PKG.mcpName);
+    expect(served.name).toBe(SERVER_JSON.name);
+    expect(served.name.split("/").at(-1)).toBe(serverInfo?.name);
+    expect(served.packages[0]?.identifier).toBe(PKG.name);
+    expect(PKG.repository.url).toContain(served.repository.url.replace("https://", ""));
+    // Every modern revision discover reports is advertised, in its order, first ...
+    expect(advertised.slice(0, (discover["supportedVersions"] as string[]).length)).toEqual(discover["supportedVersions"]);
+    // ... and each 2025-era one is the revision initialize negotiates when asked for it.
+    expect(legacy.length).toBeGreaterThan(0);
+    for (const version of legacy) {
+      const initialized = await rpc(handler, "initialize", {
+        protocolVersion: version,
+        capabilities: {},
+        clientInfo: { name: "card-test", version: "0" },
+      });
+      expect(initialized["protocolVersion"], version).toBe(version);
+    }
+  });
+
+  it("answers at /mcp/server-card too, the same card", async () => {
+    const handler = createRemoteHandler();
+    expect(await (await card(handler, "/mcp/server-card")).text()).toBe(await (await card(handler)).text());
+  });
+
+  it("answers HEAD with the same headers and no body", async () => {
+    const response = await card(createRemoteHandler(), "/server-card", "HEAD");
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/mcp-server-card+json");
+    expect(response.headers.get("access-control-allow-origin")).toBe("*");
+    expect(await response.text()).toBe("");
+  });
+
+  it("hands a POST to /server-card to the MCP handler, not the card", async () => {
+    const response = await createRemoteHandler().fetch(
+      new Request("https://mcp.cogdepot.com/server-card", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "t", version: "0" } },
+        }),
+      }),
+    );
+
+    const text = await response.text();
+    expect(text).toContain("serverInfo");
+    expect(text).not.toContain("websiteUrl");
+  });
+
+  it("hands other paths and methods to the inner handler", async () => {
+    const seen: string[] = [];
+    const inner = {
+      fetch: async (request: Request) => {
+        seen.push(`${request.method} ${new URL(request.url).pathname}`);
+        return new Response(null, { status: 204 });
+      },
+    } as unknown as McpHttpHandler;
+    const handler = serveServerCard(inner, "https://mcp.cogdepot.com");
+
+    for (const request of [
+      new Request("https://mcp.cogdepot.com/server-card/x"),
+      new Request("https://mcp.cogdepot.com/mcp/server-card.json"),
+      new Request("https://mcp.cogdepot.com/server-card", { method: "DELETE" }),
+    ]) {
+      expect((await handler.fetch(request)).status).toBe(204);
+    }
+    expect(seen).toEqual(["GET /server-card/x", "GET /mcp/server-card.json", "DELETE /server-card"]);
+  });
+
+  it("names the deployment by its OAuth resource, and serves it without a token where sign-in is required", async () => {
+    vi.stubEnv("COGDEPOT_OAUTH_ISSUER", "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_x");
+    vi.stubEnv("COGDEPOT_OAUTH_CLIENT_ID", "client");
+    vi.stubEnv("COGDEPOT_OAUTH_RESOURCE", "https://staging.mcp.cogdepot.com");
+    vi.stubEnv("COGDEPOT_OAUTH_REQUIRE_SIGN_IN", "true");
+
+    const response = await createRemoteHandler().fetch(
+      // The Host does not decide it.
+      new Request("https://evil.example/server-card"),
+    );
+
+    expect(response.status).toBe(200);
+    const served = (await response.json()) as { remotes: Array<{ url: string }> };
+    expect(served.remotes[0]?.url).toBe("https://staging.mcp.cogdepot.com");
   });
 });
 
