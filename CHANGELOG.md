@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+- **Claude can sign in to the hosted server by its published identity.** The
+  OAuth relay keeps an allowlist with one entry, Claude's client ID metadata
+  document `https://claude.ai/oauth/mcp-oauth-client-metadata`, pinned as read on
+  2026-12-13 with its one redirect address and the `none` auth method. Where the
+  deployment sets the new `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID`, `/oauth/authorize`
+  and `/oauth/token` swap that URL for a public app client in the user pool,
+  keeping PKCE, the state and the scopes, refreshes included; a redirect address
+  the document does not list is refused with an OAuth error, never followed. The
+  authorization-server metadata then advertises
+  `client_id_metadata_document_supported` and the `none` auth method, so Claude's
+  "Use Claude's published identity" option signs in with no client id or secret
+  to enter, and the token check accepts tokens from either client. The document is
+  never fetched. Any other client id goes through unchanged, and with the
+  variable unset nothing changes at all. Cursor is not supported yet: its sign-in
+  ends on a callback address the public client does not accept. The deploy reads
+  the id from SSM `/cogdepot/<stage>/cognito_agent_public_client_id` and keeps
+  the stack's value when it cannot.
+
 ### Fixed
 
 - **The hosted server no longer promises list-change notices it cannot send.**

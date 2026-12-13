@@ -119,6 +119,14 @@ no token is served the keyless tools, unless the deployment sets
 handshake and otherwise asked to sign in. No token is sent anywhere other than
 the `cogdepot.com` host the base URL already constrains.
 
+Where the deployment also sets `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID`, an app on a
+short allowlist written into the code (today only Claude) can sign in by its
+published client id. The server forwards that app's own sign-in requests to the
+Cognito user pool as before, with only the client id swapped for the public one,
+and refuses a redirect address the app did not publish. It never fetches the
+app's published document or any other address a caller names, and it collects
+nothing more than it did before.
+
 ## What the hosted server logs
 
 This section is about the hosted server at `mcp.cogdepot.com` only. The npm

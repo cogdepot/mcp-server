@@ -67,6 +67,13 @@
           "format": "string"
         },
         {
+          "name": "COGDEPOT_OAUTH_PUBLIC_CLIENT_ID",
+          "description": "Remote HTTP server only. A public (no secret, PKCE) app-client id that an allowlisted app's published client id is mapped to, so Claude can sign in by its published identity. Unset turns the allowlist off. Requires OAuth. Ignored by the stdio server.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
           "name": "COGDEPOT_OAUTH_REQUIRE_SIGN_IN",
           "description": "Remote HTTP server only. true refuses a request with no token, except the protocol handshake, with a sign-in challenge instead of serving the keyless tools. Requires OAuth. Ignored by the stdio server.",
           "isRequired": false,

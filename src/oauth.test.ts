@@ -9,7 +9,9 @@ import {
 } from "jose";
 
 import {
+  ALLOWLISTED_CLIENTS,
   InvalidOAuthConfigError,
+  allowlistedClient,
   authorizationServerMetadata,
   createCognitoVerifier,
   protectedResourceMetadata,
@@ -230,5 +232,127 @@ describe("createCognitoVerifier", () => {
     );
     expect(info.extra).not.toHaveProperty("username");
     expect(info.extra).toMatchObject({ sub: "sub-abc" });
+  });
+});
+
+describe("the published-identity allowlist", () => {
+  const CLAUDE = "https://claude.ai/oauth/mcp-oauth-client-metadata";
+  const PUBLIC_CLIENT_ID = "the-public-app-client";
+  const WITH_PUBLIC: OAuthConfig = { ...CONFIG, publicClientId: PUBLIC_CLIENT_ID };
+
+  const upstream = {
+    issuer: ISSUER,
+    authorization_endpoint: "https://pool.auth.us-east-1.amazoncognito.com/oauth2/authorize",
+    token_endpoint: "https://pool.auth.us-east-1.amazoncognito.com/oauth2/token",
+    jwks_uri: `${ISSUER}/.well-known/jwks.json`,
+    token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
+  };
+
+  it("pins Claude's published document as read on 2026-12-13, and nothing else", () => {
+    expect(ALLOWLISTED_CLIENTS).toEqual([
+      {
+        clientId: CLAUDE,
+        redirectUris: ["https://claude.ai/api/mcp/auth_callback"],
+        tokenEndpointAuthMethod: "none",
+      },
+    ]);
+  });
+
+  it("matches a client id as an exact string only", () => {
+    expect(allowlistedClient(CLAUDE)?.clientId).toBe(CLAUDE);
+    for (const near of [`${CLAUDE}/`, CLAUDE.toUpperCase(), "https://claude.ai/oauth", "", null, undefined]) {
+      expect(allowlistedClient(near), String(near)).toBeUndefined();
+    }
+  });
+
+  describe("resolveOAuthConfig", () => {
+    const BASE = { issuer: ISSUER, clientId: CLIENT_ID, resource: "https://mcp.cogdepot.com/" };
+
+    it("carries a public client id when one is set, trimmed", () => {
+      expect(resolveOAuthConfig({ ...BASE, publicClientId: `  ${PUBLIC_CLIENT_ID}\n` })?.publicClientId).toBe(
+        PUBLIC_CLIENT_ID,
+      );
+    });
+
+    it("resolves to exactly the old configuration when it is unset or blank", () => {
+      const expected = { ...BASE, scopes: [], requireSignIn: false };
+      expect(resolveOAuthConfig(BASE)).toEqual(expected);
+      expect(resolveOAuthConfig({ ...BASE, publicClientId: "  " })).toStrictEqual(expected);
+      expect(resolveOAuthConfig({ ...BASE, publicClientId: undefined })).toStrictEqual(expected);
+    });
+
+    it("refuses a public client id with no OAuth to relay it through", () => {
+      expect(() => resolveOAuthConfig({ publicClientId: PUBLIC_CLIENT_ID })).toThrow(
+        /public client id is set but OAuth is not configured/,
+      );
+    });
+  });
+
+  describe("authorizationServerMetadata", () => {
+    it("is exactly the pre-allowlist document when no public client id is configured", () => {
+      expect(authorizationServerMetadata(CONFIG, upstream)).toStrictEqual({
+        ...upstream,
+        issuer: CONFIG.resource,
+        authorization_endpoint: "https://mcp.cogdepot.com/oauth/authorize",
+        token_endpoint: "https://mcp.cogdepot.com/oauth/token",
+        scopes_supported: CONFIG.scopes,
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+      });
+    });
+
+    it("advertises both signals Claude checks when a public client id is configured", () => {
+      const doc = authorizationServerMetadata(WITH_PUBLIC, upstream);
+      expect(doc["client_id_metadata_document_supported"]).toBe(true);
+      expect(doc["token_endpoint_auth_methods_supported"]).toEqual([
+        "client_secret_basic",
+        "client_secret_post",
+        "none",
+      ]);
+      // Upstream's own list is not mutated.
+      expect(upstream.token_endpoint_auth_methods_supported).toEqual(["client_secret_basic", "client_secret_post"]);
+    });
+
+    it("keeps RFC 8414's default method when upstream states none, and never lists none twice", () => {
+      const { token_endpoint_auth_methods_supported: _omitted, ...withoutMethods } = upstream;
+      expect(
+        authorizationServerMetadata(WITH_PUBLIC, withoutMethods)["token_endpoint_auth_methods_supported"],
+      ).toEqual(["client_secret_basic", "none"]);
+      expect(
+        authorizationServerMetadata(WITH_PUBLIC, {
+          ...upstream,
+          token_endpoint_auth_methods_supported: ["none", 7, "client_secret_basic"],
+        })["token_endpoint_auth_methods_supported"],
+      ).toEqual(["none", "client_secret_basic"]);
+    });
+  });
+
+  describe("createCognitoVerifier", () => {
+    it("accepts a token issued to the public client when it is configured, and reports that client", async () => {
+      const verifier = createCognitoVerifier(WITH_PUBLIC, getKey);
+      const info = await verifier.verifyAccessToken(await accessToken({ client_id: PUBLIC_CLIENT_ID }));
+      expect(info.clientId).toBe(PUBLIC_CLIENT_ID);
+    });
+
+    it("still accepts the confidential client's token alongside it", async () => {
+      const verifier = createCognitoVerifier(WITH_PUBLIC, getKey);
+      expect((await verifier.verifyAccessToken(await accessToken())).clientId).toBe(CLIENT_ID);
+    });
+
+    it("refuses the public client's token where none is configured", async () => {
+      const verifier = createCognitoVerifier(CONFIG, getKey);
+      await expect(
+        verifier.verifyAccessToken(await accessToken({ client_id: PUBLIC_CLIENT_ID })),
+      ).rejects.toThrow(/different client/i);
+    });
+
+    it("refuses a token with no client_id claim, configured or not", async () => {
+      for (const config of [CONFIG, WITH_PUBLIC]) {
+        const verifier = createCognitoVerifier(config, getKey);
+        await expect(
+          verifier.verifyAccessToken(await accessToken({ client_id: undefined })),
+        ).rejects.toThrow(/different client/i);
+      }
+    });
   });
 });

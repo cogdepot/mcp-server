@@ -66,6 +66,16 @@ Parameters:
     Default: ""
     Description: COGDEPOT_OAUTH_CLIENT_ID - the agent app-client id tokens are bound to.
 
+  OAuthPublicClientId:
+    Type: String
+    Default: ""
+    Description: >
+      COGDEPOT_OAUTH_PUBLIC_CLIENT_ID - the public (no secret, PKCE) agent
+      app-client id that allowlisted apps' published client ids are mapped to.
+      Empty turns the allowlist off. A plain String rather than an SSM-typed
+      parameter, so a stack deploys before the parameter exists; deploy.yml reads
+      /cogdepot/<stage>/cognito_agent_public_client_id and passes it in.
+
   OAuthResource:
     Type: String
     Default: ""
@@ -242,6 +252,8 @@ Resources:
           # to turn on the OAuth gate; a half-set config fails the cold start.
           COGDEPOT_OAUTH_ISSUER: !Ref OAuthIssuer
           COGDEPOT_OAUTH_CLIENT_ID: !Ref OAuthClientId
+          # Optional on top of the four above: empty leaves the allowlist off.
+          COGDEPOT_OAUTH_PUBLIC_CLIENT_ID: !Ref OAuthPublicClientId
           COGDEPOT_OAUTH_RESOURCE: !Ref OAuthResource
           COGDEPOT_OAUTH_SCOPES: !Ref OAuthScopes
           # The NAME of the SSM parameter holding the stage key that the staging

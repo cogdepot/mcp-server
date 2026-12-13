@@ -164,6 +164,15 @@ export const OAUTH_AUTHORIZE_PATH = "/oauth/authorize";
 export const OAUTH_TOKEN_PATH = "/oauth/token";
 
 /**
+ * The OAuth error description for an allowlisted app's request whose redirect
+ * the relay refuses (see ALLOWLISTED_CLIENTS in oauth.ts). On the authorize leg
+ * it is answered in place, never by redirecting, because the redirect is the
+ * thing in doubt.
+ */
+export const OAUTH_REDIRECT_URI_REFUSED =
+  "redirect_uri must appear exactly once and be one this client's published metadata document lists.";
+
+/**
  * The keyless listing preview, used only when the discovery document does not
  * state one.
  *

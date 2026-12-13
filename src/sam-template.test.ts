@@ -80,3 +80,29 @@ describe("SAM template OAuth routes", () => {
     expect(routeSettings().size).toBe(oauthPaths.length);
   });
 });
+
+describe("the public agent client id reaches the function", () => {
+  // Without these, the relay's allowlist stays off in the deployment whatever
+  // the code does: the variable is optional and an absent one is not an error.
+  const WORKFLOW = readFileSync(".github/workflows/deploy.yml", "utf8").replace(/\r\n/g, "\n");
+  const SSM_NAME = "/cogdepot/$STAGE/cognito_agent_public_client_id";
+
+  it("declares OAuthPublicClientId as a plain String defaulting empty, so a stack deploys before the parameter exists", () => {
+    expect(TEMPLATE).toMatch(/\n {2}OAuthPublicClientId:\n {4}Type: String\n {4}Default: ""\n/);
+  });
+
+  it("hands it to the function as COGDEPOT_OAUTH_PUBLIC_CLIENT_ID", () => {
+    expect(TEMPLATE).toMatch(/\n\s+COGDEPOT_OAUTH_PUBLIC_CLIENT_ID: !Ref OAuthPublicClientId\n/);
+  });
+
+  it("reads it from each stage's SSM parameter in both deploy jobs, tolerating a missing one", () => {
+    expect(WORKFLOW).toContain("STAGE: staging\n");
+    expect(WORKFLOW).toContain("STAGE: production\n");
+    expect(WORKFLOW.split(`--name "${SSM_NAME}"`)).toHaveLength(3);
+    expect(WORKFLOW.split('OVERRIDES+=("OAuthPublicClientId=$PUBLIC_CLIENT_ID")')).toHaveLength(3);
+    // A carried-forward value is dropped before the fresh one is added, so the
+    // key never appears twice.
+    expect(WORKFLOW.split("grep -v '^OAuthPublicClientId='")).toHaveLength(3);
+    expect(WORKFLOW.split("grep -q ParameterNotFound ssm-error.txt")).toHaveLength(3);
+  });
+});

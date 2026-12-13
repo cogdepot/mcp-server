@@ -46,6 +46,57 @@ export interface OAuthConfig {
    * such as a gated staging server. False keeps the zero-configuration promise.
    */
   readonly requireSignIn: boolean;
+  /**
+   * The public (no secret, PKCE) app-client id that an allowlisted app's
+   * published client id is mapped to on the authorize and token legs. Absent
+   * means the allowlist is off: no metadata flag is advertised, an allowlisted
+   * URL is forwarded as any other client id, and the verifier accepts only
+   * `clientId`.
+   */
+  readonly publicClientId?: string;
+}
+
+/**
+ * An app that signs in by its published client ID metadata document instead of
+ * a client id registered with Cognito. Its fields are pinned here from the
+ * document, never fetched: no URL a caller names is ever requested.
+ */
+export interface AllowlistedClient {
+  /** The metadata document's URL, which is also the client id the app sends. */
+  readonly clientId: string;
+  /** The document's `redirect_uris`; any other redirect is refused. */
+  readonly redirectUris: readonly string[];
+  /** The document's `token_endpoint_auth_method`. */
+  readonly tokenEndpointAuthMethod: "none";
+}
+
+/**
+ * The apps allowed to sign in by their published identity. One entry today.
+ *
+ * Claude: https://claude.ai/oauth/mcp-oauth-client-metadata, read 2026-12-13.
+ * It answered `client_id` equal to that URL, `redirect_uris`
+ * ["https://claude.ai/api/mcp/auth_callback"], `token_endpoint_auth_method`
+ * "none", and the authorization_code and refresh_token grants. Claude takes
+ * this path only when the authorization-server metadata advertises
+ * `client_id_metadata_document_supported` and "none" among the token endpoint
+ * auth methods (see authorizationServerMetadata). If the document changes, this
+ * entry is updated by hand after reading it again.
+ */
+export const ALLOWLISTED_CLIENTS: readonly AllowlistedClient[] = [
+  {
+    clientId: "https://claude.ai/oauth/mcp-oauth-client-metadata",
+    redirectUris: ["https://claude.ai/api/mcp/auth_callback"],
+    tokenEndpointAuthMethod: "none",
+  },
+];
+
+/**
+ * The allowlisted app a client id names, compared as an exact string, or
+ * undefined when it names none of them. Only consulted when the deployment
+ * configures a public client id.
+ */
+export function allowlistedClient(clientId: string | null | undefined): AllowlistedClient | undefined {
+  return ALLOWLISTED_CLIENTS.find((client) => client.clientId === clientId);
 }
 
 /** Thrown when OAuth config is partially or invalidly set - a misconfiguration worth stopping for. */
@@ -68,11 +119,13 @@ export function resolveOAuthConfig(values: {
   resource?: string | undefined;
   scopes?: readonly string[] | undefined;
   requireSignIn?: boolean | undefined;
+  publicClientId?: string | undefined;
 }): OAuthConfig | undefined {
   const issuer = values.issuer?.trim();
   const clientId = values.clientId?.trim();
   const resource = values.resource?.trim();
   const requireSignIn = values.requireSignIn ?? false;
+  const publicClientId = values.publicClientId?.trim() || undefined;
 
   if (!issuer && !clientId && !resource) {
     // Requiring sign-in with nothing to sign in to would leave the server open
@@ -80,6 +133,13 @@ export function resolveOAuthConfig(values: {
     if (requireSignIn) {
       throw new InvalidOAuthConfigError(
         "Sign-in is required but OAuth is not configured. Set the issuer, client id and resource too, or drop the requirement.",
+      );
+    }
+    // A public client with no OAuth around it would map client ids for a relay
+    // that does not exist. Refuse it for the same reason.
+    if (publicClientId) {
+      throw new InvalidOAuthConfigError(
+        "A public client id is set but OAuth is not configured. Set the issuer, client id and resource too, or drop it.",
       );
     }
     return undefined;
@@ -100,6 +160,9 @@ export function resolveOAuthConfig(values: {
     resource,
     scopes: values.scopes ?? [],
     requireSignIn,
+    // Only present when set, so a deployment without one resolves to exactly the
+    // configuration it had before the allowlist existed.
+    ...(publicClientId ? { publicClientId } : {}),
   };
 }
 
@@ -156,7 +219,11 @@ export function protectedResourceMetadata(config: OAuthConfig): Record<string, u
  *    client checks before starting;
  *  - `grant_types_supported` is stated explicitly rather than left to the client's
  *    default, and `scopes_supported` is set to the resource server's trading scopes
- *    rather than Cognito's default openid/email/phone/profile.
+ *    rather than Cognito's default openid/email/phone/profile;
+ *  - only where a public client id is configured: `client_id_metadata_document_supported`
+ *    is true and "none" joins `token_endpoint_auth_methods_supported`, the two
+ *    signals an app needs before it signs in by its published identity (see
+ *    ALLOWLISTED_CLIENTS). Without one the document is exactly what it was.
  *
  * jwks_uri and the signing-algorithm fields pass through as Cognito's, because the
  * tokens are still Cognito's and carry Cognito's `iss` - which is what the verifier
@@ -176,7 +243,26 @@ export function authorizationServerMetadata(
     scopes_supported: [...config.scopes],
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
+    ...(config.publicClientId
+      ? {
+          client_id_metadata_document_supported: true,
+          token_endpoint_auth_methods_supported: withNoneAuthMethod(
+            upstream["token_endpoint_auth_methods_supported"],
+          ),
+        }
+      : {}),
   };
+}
+
+/**
+ * The upstream token-endpoint auth methods with "none" added once. A missing
+ * list means RFC 8414's default, client_secret_basic, which is kept.
+ */
+function withNoneAuthMethod(upstreamMethods: unknown): string[] {
+  const methods = Array.isArray(upstreamMethods)
+    ? upstreamMethods.filter((method): method is string => typeof method === "string")
+    : ["client_secret_basic"];
+  return methods.includes("none") ? methods : [...methods, "none"];
 }
 
 /**
@@ -196,6 +282,7 @@ export function createCognitoVerifier(
   // refetches on an unknown kid, so it is built once per verifier not per request.
   getKey: JWTVerifyGetKey = createRemoteJWKSet(new URL(`${config.issuer}/.well-known/jwks.json`)),
 ): { verifyAccessToken(token: string): Promise<AuthInfo> } {
+  const acceptedClientIds = [config.clientId, ...(config.publicClientId ? [config.publicClientId] : [])];
   return {
     async verifyAccessToken(token: string): Promise<AuthInfo> {
       let payload: JWTPayload;
@@ -210,11 +297,15 @@ export function createCognitoVerifier(
 
       // Cognito-specific claims, checked explicitly. token_use guards against an
       // ID token being presented where an access token is required; client_id is
-      // the binding that stands in for the absent `aud`.
+      // the binding that stands in for the absent `aud`. Either configured client
+      // binds: the confidential one, or the public one allowlisted apps are mapped
+      // to. An unset public id is dropped, so a token with no client_id never
+      // matches it.
       if (payload["token_use"] !== "access") {
         throw invalidToken("not an access token (token_use is not 'access')");
       }
-      if (payload["client_id"] !== config.clientId) {
+      const tokenClientId = payload["client_id"];
+      if (typeof tokenClientId !== "string" || !acceptedClientIds.includes(tokenClientId)) {
         throw invalidToken("token was issued for a different client");
       }
       if (typeof payload.exp !== "number") {
@@ -223,7 +314,7 @@ export function createCognitoVerifier(
 
       return {
         token,
-        clientId: config.clientId,
+        clientId: tokenClientId,
         scopes: parseScopes(payload["scope"]),
         expiresAt: payload.exp,
         extra: {

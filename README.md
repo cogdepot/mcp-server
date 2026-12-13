@@ -71,10 +71,11 @@ rotate. A client that configures MCP servers as JSON with a URL instead
 **Set the connector to sign in up front.** In claude.ai's custom-connector dialog
 that is the authentication option **"Sign in now"** (called "Always required" in
 earlier versions of the dialog). Otherwise the dialog tends to pre-select "No
-sign-in (Detected)" and stays keyless. For the OAuth client, choose **"Use your own
-OAuth client"** and enter a client id and secret registered with cogDepot. See
-[Remote server](#remote-server) for why, and why "Sign in when needed" and the
-automatic client options do not work here.
+sign-in (Detected)" and stays keyless. For the OAuth client, choose **"Use Claude's
+published identity"**: there is no client id or secret to enter. **"Use your own
+OAuth client"**, with a client id and secret registered with cogDepot, still works.
+See [Remote server](#remote-server) for why, why "Sign in when needed" and
+"Register automatically" do not work here, and why Cursor is not supported yet.
 
 ### Environment variables
 
@@ -84,12 +85,13 @@ automatic client options do not work here.
 | `COGDEPOT_API_BASE_URL` | no | Point the server at a non-production deployment, e.g. `https://staging.api.cogdepot.com`. **Constrained to https and to `cogdepot.com` hosts** - anything else is refused and the server exits rather than silently running against production. The constraint exists because this process attaches your API key to every request |
 | `COGDEPOT_STAGE_KEY` | no | The stage key of a gated non-production deployment. Sent as `x-preview-key` on every request to that deployment's API and storefront, the keyless ones included, because the gate refuses requests without it. Never sent to production's hosts or outside `cogdepot.com`, and **refused at startup unless `COGDEPOT_API_BASE_URL` points somewhere other than production**. Trailing newlines are dropped; empty or `PLACEHOLDER_HASH_PREFIX` means no key |
 
-The four `COGDEPOT_OAUTH_*` variables are for the **remote HTTP server only** (`npm run serve:remote`), and only when it runs behind per-user OAuth rather than the static-header key. They are set on the deployment, never in a stdio client config. Set all of the issuer, client id and resource together, or none - a half-set config is refused at startup. Unset (the default), the remote server stays on the static-header model and the stdio server ignores them entirely.
+The `COGDEPOT_OAUTH_*` variables are for the **remote HTTP server only** (`npm run serve:remote`), and only when it runs behind per-user OAuth rather than the static-header key. They are set on the deployment, never in a stdio client config. Set all of the issuer, client id and resource together, or none - a half-set config is refused at startup. Unset (the default), the remote server stays on the static-header model and the stdio server ignores them entirely.
 
 | Variable | Required | Purpose |
 |---|---|---|
 | `COGDEPOT_OAUTH_ISSUER` | no | The Cognito user-pool issuer whose access tokens the remote server accepts, e.g. `https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXX`. https only |
 | `COGDEPOT_OAUTH_CLIENT_ID` | no | The app-client id a presented token's `client_id` claim must equal - the binding that stands in for the absent `aud` on a Cognito access token |
+| `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID` | no | A second, public app client (no secret, PKCE) that an allowlisted app's published client id is mapped to on `/oauth/authorize` and `/oauth/token`; a token issued to it is accepted too. Set, the authorization-server metadata advertises `client_id_metadata_document_supported` and the `none` auth method; unset, the allowlist is off and nothing changes. Set with OAuth unset is refused at startup |
 | `COGDEPOT_OAUTH_RESOURCE` | no | This server's own resource identifier, published in the protected-resource-metadata document a `401` points clients at. https only |
 | `COGDEPOT_OAUTH_SCOPES` | no | Space- or comma-separated scopes advertised as available, e.g. `cogdepot/read cogdepot/trade:finalize`. Advertised only; cogDepot itself is the authority on which scope each action requires |
 | `COGDEPOT_OAUTH_REQUIRE_SIGN_IN` | no | `true` refuses a request with no token, except the handshake, with a sign-in challenge instead of serving the keyless tools. `false` or unset keeps the keyless tools for anonymous callers. Any other value, or `true` with OAuth unset, is refused at startup. The template sets it on staging only |
@@ -373,12 +375,30 @@ keyless-friendly design, not a misconfiguration. The staging server is the
 exception: it requires sign-in (below) and does challenge an anonymous request,
 but "Sign in now" is still the setting to use.
 
-**For the OAuth client, choose "Use your own OAuth client"** and enter a client id
-and secret registered with cogDepot. Sign-in runs on a Cognito user pool, which
-accepts only client ids registered in advance. Its authorization-server metadata
-advertises neither a `registration_endpoint` nor client metadata documents, so
-claude.ai's "Register automatically" and "Use Claude's published identity" have
-nothing to sign in with.
+**For the OAuth client, choose "Use Claude's published identity".** Sign-in runs
+on a Cognito user pool, which accepts only client ids registered in advance and
+does not read client metadata documents. So the server keeps a short allowlist in
+`src/oauth.ts`, today one entry: Claude's published document
+`https://claude.ai/oauth/mcp-oauth-client-metadata`, pinned as read on 2026-12-13
+with its one redirect address `https://claude.ai/api/mcp/auth_callback` and the
+`none` auth method (no secret; PKCE protects the code). Where the deployment sets
+`COGDEPOT_OAUTH_PUBLIC_CLIENT_ID`, the authorization-server metadata advertises
+`client_id_metadata_document_supported` and `none`, the two things Claude checks
+before offering this option, and `/oauth/authorize` and `/oauth/token` swap that
+URL for the id of a public app client in the pool. A redirect address the
+document does not list is refused, and the document itself is never fetched: the
+server requests no address a caller names. Any other client id goes through
+untouched. If the option is refused, the deployment has not set the public client
+yet; **"Use your own OAuth client"**, with a client id and secret registered with
+cogDepot, works either way. "Register automatically" still has nothing to sign in
+with, because the metadata advertises no `registration_endpoint`.
+
+**Cursor is not supported yet.** Its `mcp.json` can carry a static OAuth client
+id, but Cursor finishes sign-in on its own callback address, and the public app
+client accepts only Claude's two callback addresses and this server's own, so
+the flow cannot complete for Cursor whatever Cursor's settings allow. Cursor's
+documentation page on this now redirects off its site, so whether it accepts a
+client id without a secret is not established either.
 
 The server also runs over HTTP, not only stdio, and is deployed that way: a
 Lambda (`src/lambda.ts`) behind API Gateway and a custom domain answers the same
@@ -494,6 +514,18 @@ admits only named policies) before the first release that carries this template.
 Otherwise the role update is denied and the staging deploy rolls back.
 Production attaches nothing and its role is unchanged.
 
+**The public client id comes from SSM when the deploy role can read it.** The id
+of the public app client allowlisted apps are mapped to lives in the SSM
+parameter `/cogdepot/<stage>/cognito_agent_public_client_id`, created by the
+cogDepot repository's Terraform. Each deploy job reads it and passes it as the
+stack parameter `OAuthPublicClientId`, which the template hands the function as
+`COGDEPOT_OAUTH_PUBLIC_CLIENT_ID`. A parameter that does not exist yet leaves the
+stack's current value, empty on a new stack, so a deploy before the Terraform
+apply still succeeds with the allowlist off. So does a read the role is not
+allowed to make, with a warning in the job log: the deploy role in `iam_mcp.tf`
+needs `ssm:GetParameter` on that one parameter before the read can succeed. Until
+then, set it with `OAuthPublicClientId=<id>` in the manual deploy below.
+
 **To deploy by hand** - a first-time stack, or a release whose deploy job failed
 - the same three steps run locally. Check what is live first:
 
@@ -527,7 +559,7 @@ aws cloudformation describe-stacks --stack-name cogdepot-mcp-production --query 
 ```
 
 ```bash
-aws cloudformation deploy --template-file infra/sam/.packaged-production.yaml --stack-name cogdepot-mcp-production --capabilities CAPABILITY_IAM --parameter-overrides Stage=production DomainName=mcp.cogdepot.com ApiBaseUrl=https://api.cogdepot.com CertificateArn=<from the table above> OAuthIssuer=<from the table above> OAuthClientId=<from the table above> OAuthResource=https://mcp.cogdepot.com "OAuthScopes=<from the table above>"
+aws cloudformation deploy --template-file infra/sam/.packaged-production.yaml --stack-name cogdepot-mcp-production --capabilities CAPABILITY_IAM --parameter-overrides Stage=production DomainName=mcp.cogdepot.com ApiBaseUrl=https://api.cogdepot.com CertificateArn=<from the table above> OAuthIssuer=<from the table above> OAuthClientId=<from the table above> OAuthResource=https://mcp.cogdepot.com "OAuthScopes=<from the table above>" OAuthPublicClientId=<from the table above, or the SSM parameter>
 ```
 
 Staging is the same three commands with `staging` for `production`,

@@ -42,17 +42,20 @@ import { resolveApiBaseUrl, setApiBaseUrl } from "./config.js";
 import { buildServer } from "./core.js";
 import { setStageKey } from "./stage-key.js";
 import {
+  allowlistedClient,
   authorizationServerMetadata,
   createCognitoVerifier,
   parseRequireSignIn,
   protectedResourceMetadata,
   resolveOAuthConfig,
+  type AllowlistedClient,
   type OAuthConfig,
 } from "./oauth.js";
 import {
   OAUTH_AUTHORIZATION_SERVER_PATH,
   OAUTH_AUTHORIZE_PATH,
   OAUTH_PROTECTED_RESOURCE_PATH,
+  OAUTH_REDIRECT_URI_REFUSED,
   OAUTH_TOKEN_PATH,
   REMOTE_API_KEY_HEADER,
   REMOTE_BATCH_REFUSED,
@@ -166,6 +169,7 @@ export function createRemoteHandler(): McpHttpHandler {
     resource: process.env["COGDEPOT_OAUTH_RESOURCE"],
     scopes: parseScopeList(process.env["COGDEPOT_OAUTH_SCOPES"]),
     requireSignIn: parseRequireSignIn(process.env["COGDEPOT_OAUTH_REQUIRE_SIGN_IN"]),
+    publicClientId: process.env["COGDEPOT_OAUTH_PUBLIC_CLIENT_ID"],
   });
 
   if (!oauth) {
@@ -435,12 +439,17 @@ export function gateWithOAuth(
       // the resource being requested". Dropping it lets the scopes bind by their
       // `cogdepot/` prefix as Cognito expects. The audience binding `resource`
       // would carry is enforced instead by the verifier's client_id pin and by
-      // cogDepot's own scope check.
+      // cogDepot's own scope check. Where a public client id is configured, an
+      // allowlisted app's published client id is swapped for it (see
+      // relayedAuthorizeQuery); every other client id goes through as sent.
       if (request.method === "GET" && url.pathname === OAUTH_AUTHORIZE_PATH) {
+        // An allowlisted app's client id is checked and mapped before anything is
+        // fetched, so a refused redirect costs no upstream call.
+        const forwarded = relayedAuthorizeQuery(withoutResourceParam(url.search), config);
+        if (forwarded instanceof Response) return forwarded;
         const upstream = await upstreamDiscovery();
         const authorizeEndpoint = upstream && upstreamEndpoint(upstream, "authorization_endpoint");
         if (!authorizeEndpoint) return upstreamUnreachable();
-        const forwarded = withoutResourceParam(url.search);
         return new Response(null, {
           status: 302,
           headers: { location: forwarded ? `${authorizeEndpoint}?${forwarded}` : authorizeEndpoint },
@@ -453,12 +462,13 @@ export function gateWithOAuth(
       // client_secret_basic, the form body for client_secret_post - and the tokens
       // Cognito mints are returned unchanged. The `resource` indicator is stripped
       // from the body for the same reason it is stripped at authorize: Cognito
-      // rejects it, and the binding it stands for is enforced elsewhere.
+      // rejects it, and the binding it stands for is enforced elsewhere. An
+      // allowlisted app's client id is mapped here too (see relayedTokenForm).
       if (request.method === "POST" && url.pathname === OAUTH_TOKEN_PATH) {
         const upstream = await upstreamDiscovery();
         const tokenEndpoint = upstream && upstreamEndpoint(upstream, "token_endpoint");
         if (!tokenEndpoint) return upstreamUnreachable();
-        return proxyToken(tokenEndpoint, request);
+        return proxyToken(tokenEndpoint, request, config);
       }
 
       const token = bearerFromAuthorization(request);
@@ -597,9 +607,16 @@ function jsonResponse(body: unknown, status: number): Response {
  * it sent it - the Authorization header for client_secret_basic, the form body
  * for client_secret_post - so the tokens Cognito mints are returned unchanged. An
  * unreachable upstream answers 502; every other status is passed through, since a
- * 400 invalid_grant from Cognito is a real answer the client must see.
+ * 400 invalid_grant from Cognito is a real answer the client must see. A form
+ * body from an allowlisted app is mapped to the public client first (see
+ * relayedTokenForm), and then no Authorization header is forwarded: that client
+ * authenticates with method none.
  */
-async function proxyToken(tokenEndpoint: string, request: Request): Promise<Response> {
+async function proxyToken(
+  tokenEndpoint: string,
+  request: Request,
+  config: OAuthConfig,
+): Promise<Response> {
   const contentType = request.headers.get("content-type") ?? "application/x-www-form-urlencoded";
   // Our own User-Agent, deliberately: the inbound client's headers are not
   // copied here (only content-type and the client's own Authorization are), so
@@ -609,14 +626,17 @@ async function proxyToken(tokenEndpoint: string, request: Request): Promise<Resp
     "user-agent": REMOTE_USER_AGENT,
   };
   const authorization = request.headers.get("authorization");
-  if (authorization) headers["authorization"] = authorization;
 
   // Strip the RFC 8707 `resource` indicator Cognito rejects (see the authorize
   // leg for why), but only from a form body - a non-form body is forwarded as-is.
   const rawBody = await request.text();
-  const requestBody = contentType.includes("application/x-www-form-urlencoded")
-    ? withoutResourceParam(rawBody)
-    : rawBody;
+  const isForm = contentType.includes("application/x-www-form-urlencoded");
+  const relayed = isForm
+    ? relayedTokenForm(withoutResourceParam(rawBody), config)
+    : { body: rawBody, mapped: false };
+  if (relayed instanceof Response) return relayed;
+  const requestBody = relayed.body;
+  if (authorization && !relayed.mapped) headers["authorization"] = authorization;
   let upstream: Response;
   try {
     upstream = await fetch(tokenEndpoint, { method: "POST", headers, body: requestBody });
@@ -651,6 +671,62 @@ function tokenFieldNames(body: string, contentType: string): string {
   if (!contentType.includes("application/x-www-form-urlencoded")) return "(non-form body)";
   const names = [...new URLSearchParams(body).keys()];
   return names.length > 0 ? names.join(",") : "(none)";
+}
+
+/**
+ * The authorize query to forward, with an allowlisted app's client id swapped
+ * for the public client id, or the refusal to answer instead.
+ *
+ * Applies only where a public client id is configured and `client_id` names an
+ * allowlisted app exactly; anything else returns the query unchanged, byte for
+ * byte. The app's `redirect_uri` must appear once and be one its pinned document
+ * lists. Otherwise the answer is a 400 `invalid_request` in place: RFC 6749
+ * 4.1.2.1 forbids redirecting to a redirect URI that did not check out. PKCE,
+ * state, scope and the rest go through untouched.
+ */
+function relayedAuthorizeQuery(query: string, config: OAuthConfig): string | Response {
+  if (!config.publicClientId) return query;
+  const params = new URLSearchParams(query);
+  const client = allowlistedClient(params.get("client_id"));
+  if (!client) return query;
+  if (!hasPinnedRedirect(params, client)) {
+    return jsonResponse({ error: "invalid_request", error_description: OAUTH_REDIRECT_URI_REFUSED }, 400);
+  }
+  params.set("client_id", config.publicClientId);
+  return params.toString();
+}
+
+/**
+ * The token form to forward, with an allowlisted app's client id swapped for the
+ * public client id, or the refusal to answer instead.
+ *
+ * Same scope as relayedAuthorizeQuery: unchanged unless the public id is set and
+ * `client_id` names an allowlisted app. Every grant is mapped, so a refresh keeps
+ * working after the first hour; an authorization-code exchange must also carry
+ * one pinned `redirect_uri`, or it is answered 400 `invalid_grant`, the error for
+ * a redirect that does not match. The code and `code_verifier` go through
+ * untouched, so Cognito checks PKCE as before.
+ */
+function relayedTokenForm(
+  form: string,
+  config: OAuthConfig,
+): { body: string; mapped: boolean } | Response {
+  const unchanged = { body: form, mapped: false };
+  if (!config.publicClientId) return unchanged;
+  const params = new URLSearchParams(form);
+  const client = allowlistedClient(params.get("client_id"));
+  if (!client) return unchanged;
+  if (params.get("grant_type") === "authorization_code" && !hasPinnedRedirect(params, client)) {
+    return jsonResponse({ error: "invalid_grant", error_description: OAUTH_REDIRECT_URI_REFUSED }, 400);
+  }
+  params.set("client_id", config.publicClientId);
+  return { body: params.toString(), mapped: true };
+}
+
+/** True when `redirect_uri` appears exactly once and the client's document lists it. */
+function hasPinnedRedirect(params: URLSearchParams, client: AllowlistedClient): boolean {
+  const redirects = params.getAll("redirect_uri");
+  return redirects.length === 1 && client.redirectUris.includes(redirects[0] ?? "");
 }
 
 /**

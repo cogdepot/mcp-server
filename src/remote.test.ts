@@ -23,6 +23,7 @@ import { resetApiBaseUrlForTesting } from "./config.js";
 import {
   OAUTH_AUTHORIZATION_SERVER_PATH,
   OAUTH_PROTECTED_RESOURCE_PATH,
+  OAUTH_REDIRECT_URI_REFUSED,
   REMOTE_API_KEY_HEADER,
   REMOTE_BATCH_REFUSED,
   REMOTE_LISTEN_REFUSED,
@@ -1450,6 +1451,313 @@ describe("the OAuth gate", () => {
     expect(res.status).toBe(400);
     expect(res.headers.get("content-type")).toBe("application/json");
     expect(writes.join("")).toContain("[fields=(none)]");
+  });
+});
+
+describe("the relay for an app signing in by its published identity", () => {
+  const CLAUDE = "https://claude.ai/oauth/mcp-oauth-client-metadata";
+  const CLAUDE_REDIRECT = "https://claude.ai/api/mcp/auth_callback";
+  const PUBLIC_CLIENT_ID = "the-public-app-client";
+  const BASE_CONFIG = {
+    issuer: "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Test",
+    clientId: "agent-client-id",
+    resource: "https://mcp.cogdepot.com",
+    scopes: ["cogdepot/read", "cogdepot/trade:finalize"],
+    requireSignIn: false,
+  } as const;
+  const WITH_PUBLIC = { ...BASE_CONFIG, publicClientId: PUBLIC_CLIENT_ID } as const;
+  const COGNITO = {
+    authorization_endpoint: "https://pool.auth.us-east-1.amazoncognito.com/oauth2/authorize",
+    token_endpoint: "https://pool.auth.us-east-1.amazoncognito.com/oauth2/token",
+    token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
+  };
+
+  /** Every outbound request, so a test can assert what reached Cognito and that nothing else was fetched. */
+  function recordUpstream(tokenAnswer: { status: number; body: unknown } = { status: 200, body: { access_token: "tok" } }) {
+    const calls: Array<{ url: string; body: string; authorization: string | null }> = [];
+    vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      calls.push({ url, body: String(init?.body ?? ""), authorization: headers.get("authorization") });
+      const body = url === COGNITO.token_endpoint ? tokenAnswer.body : COGNITO;
+      const status = url === COGNITO.token_endpoint ? tokenAnswer.status : 200;
+      return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    });
+    return calls;
+  }
+
+  const unusedInner = {
+    fetch: async () => new Response("inner", { status: 200 }),
+  } as unknown as McpHttpHandler;
+  const unusedVerifier = { verifyAccessToken: async (): Promise<AuthInfo> => Promise.reject(new Error("unused")) };
+  const gate = (config: typeof BASE_CONFIG | typeof WITH_PUBLIC) => gateWithOAuth(unusedInner, config, unusedVerifier);
+
+  const authorize = (query: string) => new Request(`https://mcp.cogdepot.com/oauth/authorize?${query}`);
+  const token = (form: string, headers: Record<string, string> = {}) =>
+    new Request("https://mcp.cogdepot.com/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
+      body: form,
+    });
+
+  const claudeAuthorize = new URLSearchParams({
+    response_type: "code",
+    client_id: CLAUDE,
+    redirect_uri: CLAUDE_REDIRECT,
+    scope: "cogdepot/read cogdepot/trade:finalize",
+    state: "the-state",
+    code_challenge: "the-challenge",
+    code_challenge_method: "S256",
+    resource: "https://mcp.cogdepot.com",
+  });
+
+  /** The query Cognito was sent, read off the 302. */
+  function forwardedQuery(response: Response): URLSearchParams {
+    const location = response.headers.get("location") ?? "";
+    expect(location.startsWith(`${COGNITO.authorization_endpoint}?`)).toBe(true);
+    return new URLSearchParams(location.slice(location.indexOf("?") + 1));
+  }
+
+  async function expectOAuthError(response: Response, status: number, error: string) {
+    expect(response.status).toBe(status);
+    expect(response.headers.get("content-type")).toBe("application/json");
+    expect(await response.json()).toEqual({ error, error_description: OAUTH_REDIRECT_URI_REFUSED });
+  }
+
+  describe("on /oauth/authorize", () => {
+    it("maps the allowlisted client id to the public client and keeps PKCE, state, scope and redirect", async () => {
+      const calls = recordUpstream();
+
+      const response = await gate(WITH_PUBLIC).fetch(authorize(claudeAuthorize.toString()));
+
+      expect(response.status).toBe(302);
+      const forwarded = forwardedQuery(response);
+      expect(forwarded.get("client_id")).toBe(PUBLIC_CLIENT_ID);
+      expect(forwarded.getAll("client_id")).toHaveLength(1);
+      expect(forwarded.get("redirect_uri")).toBe(CLAUDE_REDIRECT);
+      expect(forwarded.get("code_challenge")).toBe("the-challenge");
+      expect(forwarded.get("code_challenge_method")).toBe("S256");
+      expect(forwarded.get("state")).toBe("the-state");
+      expect(forwarded.get("scope")).toBe("cogdepot/read cogdepot/trade:finalize");
+      expect(forwarded.get("response_type")).toBe("code");
+      expect(forwarded.has("resource")).toBe(false);
+      // Only Cognito's discovery was fetched; the published document never is.
+      expect(calls.map((c) => c.url)).toEqual([`${BASE_CONFIG.issuer}/.well-known/openid-configuration`]);
+    });
+
+    it.each([
+      ["a redirect the document does not list", { redirect_uri: "https://evil.example/callback" }],
+      ["Claude's other host, which the document does not list", { redirect_uri: "https://claude.com/api/mcp/auth_callback" }],
+      ["a redirect differing only by a trailing slash", { redirect_uri: `${CLAUDE_REDIRECT}/` }],
+      ["no redirect at all", { redirect_uri: undefined }],
+    ])("refuses %s in place, without redirecting or fetching anything", async (_, change) => {
+      const calls = recordUpstream();
+      const query = new URLSearchParams(claudeAuthorize);
+      if (change.redirect_uri === undefined) query.delete("redirect_uri");
+      else query.set("redirect_uri", change.redirect_uri);
+
+      const response = await gate(WITH_PUBLIC).fetch(authorize(query.toString()));
+
+      expect(response.headers.get("location")).toBeNull();
+      await expectOAuthError(response, 400, "invalid_request");
+      expect(calls).toEqual([]);
+    });
+
+    it("refuses a second redirect smuggled beside the pinned one", async () => {
+      recordUpstream();
+      const query = new URLSearchParams(claudeAuthorize);
+      query.append("redirect_uri", "https://evil.example/callback");
+
+      await expectOAuthError(await gate(WITH_PUBLIC).fetch(authorize(query.toString())), 400, "invalid_request");
+    });
+
+    it("passes an unlisted client id through byte for byte", async () => {
+      recordUpstream();
+      const query = "client_id=abc&redirect_uri=https%3A%2F%2Fanywhere.example%2Fcb&code_challenge=xyz";
+
+      const response = await gate(WITH_PUBLIC).fetch(authorize(query));
+
+      expect(response.headers.get("location")).toBe(`${COGNITO.authorization_endpoint}?${query}`);
+    });
+
+    it("passes even the allowlisted URL through untouched when no public client id is configured", async () => {
+      recordUpstream();
+      const query = new URLSearchParams(claudeAuthorize);
+      query.delete("resource");
+      query.set("redirect_uri", "https://evil.example/callback");
+
+      const response = await gate(BASE_CONFIG).fetch(authorize(query.toString()));
+
+      expect(response.headers.get("location")).toBe(`${COGNITO.authorization_endpoint}?${query.toString()}`);
+    });
+  });
+
+  describe("on /oauth/token", () => {
+    const exchange = new URLSearchParams({
+      grant_type: "authorization_code",
+      code: "the-code",
+      redirect_uri: CLAUDE_REDIRECT,
+      client_id: CLAUDE,
+      code_verifier: "the-verifier",
+      resource: "https://mcp.cogdepot.com",
+    });
+
+    it("maps the code exchange to the public client, keeping the code and code_verifier", async () => {
+      const calls = recordUpstream();
+
+      const response = await gate(WITH_PUBLIC).fetch(token(exchange.toString()));
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ access_token: "tok" });
+      const sent = calls.find((c) => c.url === COGNITO.token_endpoint);
+      const form = new URLSearchParams(sent?.body ?? "");
+      expect(form.get("client_id")).toBe(PUBLIC_CLIENT_ID);
+      expect(form.get("code")).toBe("the-code");
+      expect(form.get("code_verifier")).toBe("the-verifier");
+      expect(form.get("redirect_uri")).toBe(CLAUDE_REDIRECT);
+      expect(form.get("grant_type")).toBe("authorization_code");
+      expect(form.has("resource")).toBe(false);
+      expect(sent?.authorization).toBeNull();
+      expect(calls.some((c) => c.url.includes("claude.ai"))).toBe(false);
+    });
+
+    it("maps a refresh, which carries no redirect, so sign-in outlives the first token", async () => {
+      const calls = recordUpstream();
+      const refresh = `grant_type=refresh_token&refresh_token=the-refresh&client_id=${encodeURIComponent(CLAUDE)}`;
+
+      const response = await gate(WITH_PUBLIC).fetch(token(refresh));
+
+      expect(response.status).toBe(200);
+      const form = new URLSearchParams(calls.find((c) => c.url === COGNITO.token_endpoint)?.body ?? "");
+      expect(form.get("client_id")).toBe(PUBLIC_CLIENT_ID);
+      expect(form.get("refresh_token")).toBe("the-refresh");
+    });
+
+    it("forwards no Authorization header for the mapped client, which authenticates with none", async () => {
+      const calls = recordUpstream();
+
+      await gate(WITH_PUBLIC).fetch(token(exchange.toString(), { authorization: "Basic c29tZTpvbmU=" }));
+
+      expect(calls.find((c) => c.url === COGNITO.token_endpoint)?.authorization).toBeNull();
+    });
+
+    it.each([
+      ["a redirect the document does not list", "https://evil.example/callback"],
+      ["no redirect", undefined],
+    ])("refuses a code exchange with %s as invalid_grant, before Cognito sees it", async (_, redirect) => {
+      const calls = recordUpstream();
+      const form = new URLSearchParams(exchange);
+      if (redirect === undefined) form.delete("redirect_uri");
+      else form.set("redirect_uri", redirect);
+
+      await expectOAuthError(await gate(WITH_PUBLIC).fetch(token(form.toString())), 400, "invalid_grant");
+      expect(calls.some((c) => c.url === COGNITO.token_endpoint)).toBe(false);
+    });
+
+    it("passes an unlisted client's exchange through untouched, its own Authorization included", async () => {
+      const calls = recordUpstream();
+      const form = "grant_type=authorization_code&code=c&redirect_uri=https%3A%2F%2Fanywhere.example%2Fcb&client_id=abc";
+
+      await gate(WITH_PUBLIC).fetch(token(form, { authorization: "Basic YWJjOnNlY3JldA==" }));
+
+      const sent = calls.find((c) => c.url === COGNITO.token_endpoint);
+      expect(sent?.body).toBe(form);
+      expect(sent?.authorization).toBe("Basic YWJjOnNlY3JldA==");
+    });
+
+    it("passes the allowlisted URL through untouched when no public client id is configured", async () => {
+      const calls = recordUpstream();
+      const form = new URLSearchParams(exchange);
+      form.delete("resource");
+
+      await gate(BASE_CONFIG).fetch(token(form.toString()));
+
+      expect(calls.find((c) => c.url === COGNITO.token_endpoint)?.body).toBe(form.toString());
+    });
+
+    it("leaves a non-form body alone, even one naming the allowlisted client", async () => {
+      const calls = recordUpstream();
+      const body = JSON.stringify({ client_id: CLAUDE, redirect_uri: "https://evil.example/callback" });
+
+      await gate(WITH_PUBLIC).fetch(
+        new Request("https://mcp.cogdepot.com/oauth/token", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
+        }),
+      );
+
+      expect(calls.find((c) => c.url === COGNITO.token_endpoint)?.body).toBe(body);
+    });
+  });
+
+  describe("the authorization-server metadata", () => {
+    const metadata = async (config: typeof BASE_CONFIG | typeof WITH_PUBLIC) => {
+      recordUpstream();
+      const response = await gate(config).fetch(
+        new Request(`https://mcp.cogdepot.com${OAUTH_AUTHORIZATION_SERVER_PATH}`),
+      );
+      return (await response.json()) as Record<string, unknown>;
+    };
+
+    it("advertises the published-identity signals only where a public client id is configured", async () => {
+      const on = await metadata(WITH_PUBLIC);
+      expect(on["client_id_metadata_document_supported"]).toBe(true);
+      expect(on["token_endpoint_auth_methods_supported"]).toEqual([
+        "client_secret_basic",
+        "client_secret_post",
+        "none",
+      ]);
+
+      const off = await metadata(BASE_CONFIG);
+      expect(off).not.toHaveProperty("client_id_metadata_document_supported");
+      expect(off["token_endpoint_auth_methods_supported"]).toEqual(COGNITO.token_endpoint_auth_methods_supported);
+    });
+  });
+
+  describe("through createRemoteHandler", () => {
+    const OAUTH_ENV = {
+      COGDEPOT_OAUTH_ISSUER: BASE_CONFIG.issuer,
+      COGDEPOT_OAUTH_CLIENT_ID: BASE_CONFIG.clientId,
+      COGDEPOT_OAUTH_RESOURCE: BASE_CONFIG.resource,
+    };
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it("reads COGDEPOT_OAUTH_PUBLIC_CLIENT_ID and maps the allowlisted client with it", async () => {
+      for (const [name, value] of Object.entries(OAUTH_ENV)) vi.stubEnv(name, value);
+      vi.stubEnv("COGDEPOT_OAUTH_PUBLIC_CLIENT_ID", PUBLIC_CLIENT_ID);
+      const calls = recordUpstream();
+
+      const response = await createRemoteHandler().fetch(authorize(claudeAuthorize.toString()));
+
+      expect(forwardedQuery(response).get("client_id")).toBe(PUBLIC_CLIENT_ID);
+      expect(calls.some((c) => c.url.includes("claude.ai"))).toBe(false);
+    });
+
+    it("leaves the allowlist off and the metadata unflagged when the variable is unset", async () => {
+      for (const [name, value] of Object.entries(OAUTH_ENV)) vi.stubEnv(name, value);
+      vi.stubEnv("COGDEPOT_OAUTH_PUBLIC_CLIENT_ID", "");
+      recordUpstream();
+      const handler = createRemoteHandler();
+
+      const query = new URLSearchParams(claudeAuthorize);
+      query.delete("resource");
+      const response = await handler.fetch(authorize(query.toString()));
+      const doc = (await (
+        await handler.fetch(new Request(`https://mcp.cogdepot.com${OAUTH_AUTHORIZATION_SERVER_PATH}`))
+      ).json()) as Record<string, unknown>;
+
+      expect(response.headers.get("location")).toBe(`${COGNITO.authorization_endpoint}?${query.toString()}`);
+      expect(doc).not.toHaveProperty("client_id_metadata_document_supported");
+    });
+
+    it("refuses a public client id with OAuth unset at startup", () => {
+      vi.stubEnv("COGDEPOT_OAUTH_PUBLIC_CLIENT_ID", PUBLIC_CLIENT_ID);
+      expect(() => createRemoteHandler()).toThrow(/public client id is set but OAuth is not configured/);
+    });
   });
 });
 
