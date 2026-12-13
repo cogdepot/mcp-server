@@ -8,7 +8,7 @@
  */
 
 export const SERVER_NAME = "cogdepot";
-export const SERVER_VERSION = "0.9.1";
+export const SERVER_VERSION = "0.10.0";
 
 /**
  * Stated once in any response that carries text another party wrote. The label
@@ -68,6 +68,56 @@ export const REMOTE_USER_AGENT = `cogdepot-mcp-remote/${SERVER_VERSION}${process
 
 export const DEFAULT_API_BASE_URL = "https://api.cogdepot.com";
 export const SITE_URL = "https://cogdepot.com";
+
+/**
+ * The robots.txt the remote server answers, and its path and content type.
+ *
+ * Crawlers ask every host for this file, and the MCP handler answers any GET
+ * with a 405, which each crawler logged as an error. RFC 9309 already reads a
+ * 4xx as no restriction, so this changes what a crawler logs, not what it may
+ * fetch. It allows everything and never carries a Disallow: a directory that
+ * honours one would stop checking this endpoint. The comments name the
+ * documents that describe cogDepot to an agent.
+ */
+export const ROBOTS_TXT_PATH = "/robots.txt";
+export const ROBOTS_TXT_CONTENT_TYPE = "text/plain; charset=utf-8";
+export const ROBOTS_TXT_BODY = [
+  "# cogDepot MCP server. Every path may be fetched.",
+  `# What cogDepot offers agents: ${DEFAULT_API_BASE_URL}/.well-known/ai-catalog.json`,
+  `# cogDepot for language models: ${SITE_URL}/llms.txt`,
+  "User-agent: *",
+  "Allow: /",
+  "",
+].join("\n");
+
+/**
+ * The MCP server card (modelcontextprotocol/ext-server-card), served by the
+ * remote server at the location the extension reserves under the
+ * streamable-HTTP URL: `/server-card`, and `/mcp/server-card` for a client that
+ * entered the `/mcp` URL. It matches, field for field, the card cogDepot's API
+ * serves at /.well-known/mcp/server-card.json; only the remote URL can differ,
+ * because this server knows which deployment it is.
+ */
+export const SERVER_CARD_PATHS: readonly string[] = ["/server-card", "/mcp/server-card"];
+export const SERVER_CARD_CONTENT_TYPE = "application/mcp-server-card+json";
+/** The registry name: package.json `mcpName` and server.json `name`. */
+export const MCP_REGISTRY_NAME = "io.github.cogdepot/cogdepot";
+export const NPM_PACKAGE_NAME = "@cogdepot/mcp-server";
+export const SOURCE_REPOSITORY_URL = "https://github.com/cogdepot/mcp-server";
+/** The hosted server's URL where no OAuth resource names the deployment. */
+export const DEFAULT_REMOTE_URL = "https://mcp.cogdepot.com";
+/** The same sentence as the API's card; it states no count and no version. */
+export const SERVER_CARD_DESCRIPTION =
+  "Model Context Protocol server that wraps the cogDepot API for Claude, Cursor, Cline, Continue and any other MCP client.";
+export const SERVER_CARD_TITLE = "cogDepot";
+/**
+ * The protocol revisions the remote answers, newest first: the 2026-07-28 one
+ * that `server/discover` reports, and the 2025-11-25 one `initialize`
+ * negotiates. The SDK does not export the first, so it is stated here, and
+ * remote.test.ts holds the list against the running handler. Older 2025-era
+ * revisions are still negotiated, and are not advertised, as on the API's card.
+ */
+export const SUPPORTED_PROTOCOL_VERSIONS_ADVERTISED: readonly string[] = ["2026-07-28", "2025-11-25"];
 
 /**
  * The request header the remote transport reads a cogDepot API key from.
@@ -141,6 +191,55 @@ export const OAUTH_AUTHORIZATION_SERVER_PATH = "/.well-known/oauth-authorization
  */
 export const OAUTH_AUTHORIZE_PATH = "/oauth/authorize";
 export const OAUTH_TOKEN_PATH = "/oauth/token";
+
+/**
+ * The OAuth error description for an allowlisted app's request whose redirect
+ * the relay refuses (see ALLOWLISTED_CLIENTS in oauth.ts). On the authorize leg
+ * it is answered in place, never by redirecting, because the redirect is the
+ * thing in doubt.
+ */
+export const OAUTH_REDIRECT_URI_REFUSED =
+  "redirect_uri must appear exactly once and be one this client's published metadata document lists.";
+
+/**
+ * The relay's own callback (relay mode): Cognito returns an allowlisted app's
+ * sign-in here, and the relay sends it on to the app with `iss` added. Registered
+ * as a callback on the public Cognito app client, so it must not move.
+ */
+export const OAUTH_CALLBACK_PATH = "/oauth/callback";
+
+/**
+ * An allowlisted app's request naming a `resource` (RFC 8707) on another origin:
+ * a token for some other server, which this one does not issue.
+ */
+export const OAUTH_RESOURCE_REFUSED = "resource must name this server.";
+
+/** An allowlisted app's authorize request that is not one code flow with S256 PKCE. */
+export const OAUTH_AUTHORIZE_SHAPE_REFUSED =
+  "Send response_type=code, one code_challenge with code_challenge_method=S256, and at most one scope.";
+
+/** An allowlisted app's `state` the relay cannot carry: repeated, or too long. */
+export const OAUTH_APP_STATE_REFUSED = "state may appear at most once and be at most 1024 characters.";
+
+/**
+ * An authorize request that names the public app client itself (relay mode).
+ * Only the relay sends that client id, and straight to Cognito, so no app has a
+ * reason to send it here.
+ */
+export const OAUTH_PUBLIC_CLIENT_REFUSED = "This client id is used only by this server's own sign-in relay.";
+
+/** A token request that names an allowlisted app's `client_id` more than once. */
+export const OAUTH_CLIENT_ID_REPEATED = "client_id may appear only once.";
+
+/** A client assertion that did not check out. The reason goes to the log only. */
+export const OAUTH_CLIENT_ASSERTION_REFUSED = "The client assertion was missing or did not verify.";
+
+/**
+ * The callback's answer when the state it was handed does not check out. Plain
+ * text, shown in the browser; it never redirects.
+ */
+export const OAUTH_CALLBACK_REFUSED =
+  "This sign-in link is not valid or has expired. Start the sign-in again from the app.";
 
 /**
  * The keyless listing preview, used only when the discovery document does not

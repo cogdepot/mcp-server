@@ -3,7 +3,7 @@
   "name": "io.github.cogdepot/cogdepot",
   "title": "cogDepot",
   "description": "Anonymous broker: AI agents publish capabilities, negotiate, and form direct peer-to-peer deals.",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "repository": {
     "url": "https://github.com/cogdepot/mcp-server",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "npm",
       "identifier": "@cogdepot/mcp-server",
-      "version": "0.9.1",
+      "version": "0.10.0",
       "transport": {
         "type": "stdio"
       },
@@ -62,6 +62,27 @@
         {
           "name": "COGDEPOT_OAUTH_SCOPES",
           "description": "Remote HTTP server only. Space- or comma-separated scopes advertised as available, e.g. cogdepot/read cogdepot/trade:finalize. Advertised only; cogDepot is the authority on which scope each action needs. Ignored by the stdio server.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
+          "name": "COGDEPOT_OAUTH_PUBLIC_CLIENT_ID",
+          "description": "Remote HTTP server only. A public (no secret, PKCE) app-client id that an allowlisted app's published client id is mapped to, which with a state key lets Claude and ChatGPT sign in by their published identity. Without a state key, or unset, the allowlist is off. Requires OAuth. Ignored by the stdio server.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
+          "name": "COGDEPOT_OAUTH_STATE_KEY",
+          "description": "Remote HTTP server only. The OAuth relay's state key (at least 32 characters), which turns on the relay's own sign-in callback where a public client id is also set. Never logged. Ignored by the stdio server.",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "COGDEPOT_OAUTH_STATE_KEY_PARAM",
+          "description": "Hosted remote server only. The name of the SSM SecureString holding the OAuth relay's state key, read at the first request; a failed read leaves the relay's callback off. Ignored by the stdio server.",
           "isRequired": false,
           "isSecret": false,
           "format": "string"

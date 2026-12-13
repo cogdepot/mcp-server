@@ -66,6 +66,30 @@ Parameters:
     Default: ""
     Description: COGDEPOT_OAUTH_CLIENT_ID - the agent app-client id tokens are bound to.
 
+  OAuthPublicClientId:
+    Type: String
+    Default: ""
+    Description: >
+      COGDEPOT_OAUTH_PUBLIC_CLIENT_ID - the public (no secret, PKCE) agent
+      app-client id that allowlisted apps' published client ids are mapped to.
+      The allowlist is on only with OAuthStateKey enabled as well; empty, or
+      without the state key, it is off. A plain String rather than an SSM-typed
+      parameter, so a stack deploys before the parameter exists; deploy.yml reads
+      /cogdepot/<stage>/cognito_agent_public_client_id and passes it in.
+
+  OAuthStateKey:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, enabled]
+    Description: >
+      enabled turns on the OAuth relay's own callback: the function reads its
+      state key from the SecureString /cogdepot/<stage>/mcp_oauth_state_key at
+      its first request, and its role gets the customer-managed policy
+      cogdepot-mcp-<stage>-oauth-state-key-read, which cogDepot's Terraform
+      (iam_mcp.tf) must create, allow in the function's permissions boundary and
+      let the deploy role attach before this is set. disabled attaches nothing
+      and leaves the variable empty, so a deploy before that works.
+
   OAuthResource:
     Type: String
     Default: ""
@@ -94,6 +118,9 @@ Globals:
 Conditions:
   # Empty DomainName => dormant deploy (no domain, no mapping, no Route53).
   HasCustomDomain: !Not [!Equals [!Ref DomainName, ""]]
+
+  # The OAuth relay's state key: its read policy and parameter name, or nothing.
+  HasOAuthStateKey: !Equals [!Ref OAuthStateKey, enabled]
 
   # Retention differs by stage: staging carries connector smoke traffic with no
   # forensic value, production is the agent-facing front door.
@@ -137,6 +164,9 @@ Resources:
           ThrottlingRateLimit: 10
           ThrottlingBurstLimit: 20
         "ANY /oauth/token":
+          ThrottlingRateLimit: 10
+          ThrottlingBurstLimit: 20
+        "ANY /oauth/callback":
           ThrottlingRateLimit: 10
           ThrottlingBurstLimit: 20
       AccessLogSettings:
@@ -214,7 +244,7 @@ Resources:
       # whole unreserved pool, which the cogDepot API Lambda shares. 50 matches
       # the catch-all's burst; steady state is about 2 concurrent (25 rps at the
       # ~80 ms average), and production's 30-day peak to 2026-10-18 was 13. It
-      # is one pool for every route: the OAuth buckets above can admit up to 80
+      # is one pool for every route: the OAuth buckets above can admit up to 100
       # more at once, and a slow flood on / can hold all 50, so either can still
       # come back as Lambda throttles (5xx), sign-in included.
       # Needs the lambda:PutFunctionConcurrency and DeleteFunctionConcurrency
@@ -225,13 +255,21 @@ Resources:
       # Staging only: the read of the stage key below. The policy, like the
       # boundary above, is cogDepot's Terraform (iam_mcp.tf), which must also let
       # the deploy role attach it - apply that first, or the role update is
-      # denied and the deploy rolls back. Production gets nothing here, so its
-      # role is unchanged. SAM adds the basic execution role on its own.
+      # denied and the deploy rolls back. Production gets no stage-key policy;
+      # its role changes only once OAuthStateKey is enabled (the entry below).
+      # SAM adds the basic execution role on its own.
       Policies:
         - !If
           - IsProduction
           - !Ref AWS::NoValue
           - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/cogdepot-mcp-${Stage}-stage-key-read
+        # Both stages, only once OAuthStateKey is enabled: the read of the relay's
+        # state key. Same rule as above: cogDepot's Terraform creates it, its
+        # boundary allows it and the deploy role may attach it, first.
+        - !If
+          - HasOAuthStateKey
+          - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/cogdepot-mcp-${Stage}-oauth-state-key-read
+          - !Ref AWS::NoValue
       CodeUri: ../../lambda-dist
       Handler: index.handler
       Environment:
@@ -242,6 +280,16 @@ Resources:
           # to turn on the OAuth gate; a half-set config fails the cold start.
           COGDEPOT_OAUTH_ISSUER: !Ref OAuthIssuer
           COGDEPOT_OAUTH_CLIENT_ID: !Ref OAuthClientId
+          # Optional on top of the four above: the allowlist needs it AND the
+          # state key below; either missing leaves it off.
+          COGDEPOT_OAUTH_PUBLIC_CLIENT_ID: !Ref OAuthPublicClientId
+          # The NAME of the SecureString holding the relay's state key, never the
+          # key. Empty leaves relay mode off; so does a read that fails, which is
+          # logged and retried rather than failing the request.
+          COGDEPOT_OAUTH_STATE_KEY_PARAM: !If
+            - HasOAuthStateKey
+            - !Sub /cogdepot/${Stage}/mcp_oauth_state_key
+            - ""
           COGDEPOT_OAUTH_RESOURCE: !Ref OAuthResource
           COGDEPOT_OAUTH_SCOPES: !Ref OAuthScopes
           # The NAME of the SSM parameter holding the stage key that the staging
@@ -297,6 +345,12 @@ Resources:
           Properties:
             ApiId: !Ref McpApi
             Path: /oauth/token
+            Method: ANY
+        OAuthCallback:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref McpApi
+            Path: /oauth/callback
             Method: ANY
 
 Outputs:

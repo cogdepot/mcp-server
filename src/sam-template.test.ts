@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   OAUTH_AUTHORIZATION_SERVER_PATH,
   OAUTH_AUTHORIZE_PATH,
+  OAUTH_CALLBACK_PATH,
   OAUTH_PROTECTED_RESOURCE_PATH,
   OAUTH_TOKEN_PATH,
 } from "./strings.js";
@@ -11,7 +12,7 @@ import {
 /**
  * Ties the SAM template's OAuth throttle buckets to the paths this server serves.
  *
- * The four sign-in routes have their own route keys and RouteSettings so a
+ * The five sign-in routes have their own route keys and RouteSettings so a
  * flood on the MCP catch-all cannot 429 an operator's sign-in (cogDepot
  * api-check M1). Nothing else checks that wiring: `sam validate` sees a valid
  * template whether or not its paths match the handler, and a renamed path
@@ -55,6 +56,7 @@ describe("SAM template OAuth routes", () => {
     OAUTH_AUTHORIZATION_SERVER_PATH,
     OAUTH_AUTHORIZE_PATH,
     OAUTH_TOKEN_PATH,
+    OAUTH_CALLBACK_PATH,
   ];
 
   it("declares a route and a throttle bucket for every OAuth path the server serves", () => {
@@ -78,5 +80,85 @@ describe("SAM template OAuth routes", () => {
     // nothing would otherwise pass the orphan check vacuously.
     expect(eventRouteKeys()).toEqual(expect.arrayContaining(["ANY /", "ANY /{proxy+}"]));
     expect(routeSettings().size).toBe(oauthPaths.length);
+  });
+});
+
+describe("the public agent client id reaches the function", () => {
+  // Without these, the relay's allowlist stays off in the deployment whatever
+  // the code does: the variable is optional and an absent one is not an error.
+  const WORKFLOW = readFileSync(".github/workflows/deploy.yml", "utf8").replace(/\r\n/g, "\n");
+  const SSM_NAME = "/cogdepot/$STAGE/cognito_agent_public_client_id";
+
+  it("declares OAuthPublicClientId as a plain String defaulting empty, so a stack deploys before the parameter exists", () => {
+    expect(TEMPLATE).toMatch(/\n {2}OAuthPublicClientId:\n {4}Type: String\n {4}Default: ""\n/);
+  });
+
+  it("hands it to the function as COGDEPOT_OAUTH_PUBLIC_CLIENT_ID", () => {
+    expect(TEMPLATE).toMatch(/\n\s+COGDEPOT_OAUTH_PUBLIC_CLIENT_ID: !Ref OAuthPublicClientId\n/);
+  });
+
+  it("reads it from each stage's SSM parameter in both deploy jobs, tolerating a missing one", () => {
+    expect(WORKFLOW).toContain("STAGE: staging\n");
+    expect(WORKFLOW).toContain("STAGE: production\n");
+    expect(WORKFLOW.split(`--name "${SSM_NAME}"`)).toHaveLength(3);
+    expect(WORKFLOW.split('OVERRIDES+=("OAuthPublicClientId=$PUBLIC_CLIENT_ID")')).toHaveLength(3);
+    // A carried-forward value is dropped before the fresh one is added, so the
+    // key never appears twice.
+    expect(WORKFLOW.split("grep -v '^OAuthPublicClientId='")).toHaveLength(3);
+    expect(WORKFLOW.split("grep -q ParameterNotFound ssm-error.txt")).toHaveLength(3);
+  });
+});
+
+describe("the deploy log stays free of the account id", () => {
+  const WORKFLOW = readFileSync(".github/workflows/deploy.yml", "utf8").replace(/\r\n/g, "\n");
+
+  it("classifies a failed SSM read without printing the CLI's error, which names the account", () => {
+    // An AccessDenied message carries the role and parameter ARNs, account id
+    // included, and this repository's Actions logs are public.
+    for (const line of WORKFLOW.split("\n").filter((l) => /\becho\b/.test(l))) {
+      expect(line).not.toContain("ssm-error.txt");
+    }
+    expect(WORKFLOW).not.toMatch(/cat ssm-error\.txt|head -c \d+ ssm-error\.txt/);
+    expect(WORKFLOW.split("grep -q AccessDenied ssm-error.txt")).toHaveLength(3);
+  });
+});
+
+describe("the OAuth relay's state key", () => {
+  // Off by default, so a deploy before cogDepot's Terraform creates the read
+  // policy attaches nothing that does not exist and the stack does not roll back.
+  it("is a switch that defaults to disabled", () => {
+    expect(TEMPLATE).toMatch(
+      /\n {2}OAuthStateKey:\n {4}Type: String\n {4}Default: disabled\n {4}AllowedValues: \[disabled, enabled\]\n/,
+    );
+    expect(TEMPLATE).toContain("HasOAuthStateKey: !Equals [!Ref OAuthStateKey, enabled]");
+  });
+
+  it("attaches the read policy and names the parameter only when enabled, never the key itself", () => {
+    expect(TEMPLATE).toMatch(
+      /- !If\n\s+- HasOAuthStateKey\n\s+- !Sub arn:\$\{AWS::Partition\}:iam::\$\{AWS::AccountId\}:policy\/cogdepot-mcp-\$\{Stage\}-oauth-state-key-read\n\s+- !Ref AWS::NoValue\n/,
+    );
+    expect(TEMPLATE).toMatch(
+      /COGDEPOT_OAUTH_STATE_KEY_PARAM: !If\n\s+- HasOAuthStateKey\n\s+- !Sub \/cogdepot\/\$\{Stage\}\/mcp_oauth_state_key\n\s+- ""\n/,
+    );
+    expect(TEMPLATE).not.toMatch(/COGDEPOT_OAUTH_STATE_KEY:/);
+  });
+});
+
+describe("the deploy workflow turns the relay's state key switch on", () => {
+  const WORKFLOW = readFileSync(".github/workflows/deploy.yml", "utf8").replace(/\r\n/g, "\n");
+
+  it("passes OAuthStateKey=enabled in both jobs, dropping any carried-forward value first", () => {
+    // Nothing else sets it, and a carried "disabled" would otherwise win.
+    const drop = "grep -v '^OAuthStateKey='";
+    const set = 'OVERRIDES+=("OAuthStateKey=enabled")';
+    expect(WORKFLOW.split(set)).toHaveLength(3);
+    expect(WORKFLOW.split(drop)).toHaveLength(3);
+    const jobs = WORKFLOW.split(/\n {2}(?=staging:|production:)/).slice(1);
+    expect(jobs.map((job) => job.slice(0, job.indexOf(":")))).toEqual(["staging", "production"]);
+    for (const job of jobs) {
+      expect(job.indexOf(drop), job.slice(0, 12)).toBeGreaterThan(-1);
+      expect(job.indexOf(drop)).toBeLessThan(job.indexOf(set));
+      expect(job.indexOf(set)).toBeLessThan(job.indexOf("aws cloudformation deploy"));
+    }
   });
 });

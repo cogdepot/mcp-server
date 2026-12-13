@@ -16,6 +16,7 @@
 
 import { Buffer } from "node:buffer";
 
+import { stateKeyLoader } from "./oauth-state-key-ssm.js";
 import { createRemoteHandler } from "./remote.js";
 import { stageKeyLoader } from "./stage-key-ssm.js";
 
@@ -31,8 +32,13 @@ const remoteHandler = createRemoteHandler();
 // request and is retried on the next.
 const ensureStageKey = stageKeyLoader(process.env["COGDEPOT_STAGE_KEY_PARAM"]);
 
+// The OAuth relay's state key, read from the SSM parameter this variable names.
+// Unset, or unreadable, leaves relay mode off rather than failing the request:
+// see oauth-state-key-ssm.ts.
+const ensureOAuthStateKey = stateKeyLoader(process.env["COGDEPOT_OAUTH_STATE_KEY_PARAM"]);
+
 /** The subset of the API Gateway v2 (HTTP API) proxy event this adapter reads. */
-interface ApiGatewayV2Event {
+export interface ApiGatewayV2Event {
   readonly rawPath?: string;
   readonly rawQueryString?: string;
   readonly headers?: Record<string, string | undefined>;
@@ -46,15 +52,18 @@ interface ApiGatewayV2Event {
 }
 
 /** The API Gateway v2 proxy result shape. */
-interface ApiGatewayV2Result {
+export interface ApiGatewayV2Result {
   statusCode: number;
   headers: Record<string, string>;
+  /** Each Set-Cookie value on its own: the payload 2.0 format carries them here. */
+  cookies?: string[];
   body: string;
   isBase64Encoded: boolean;
 }
 
 export async function handler(event: ApiGatewayV2Event): Promise<ApiGatewayV2Result> {
   await ensureStageKey();
+  await ensureOAuthStateKey();
   const request = toRequest(event);
   const response = await remoteHandler.fetch(request);
   const result = await toResult(response);
@@ -69,7 +78,12 @@ export async function handler(event: ApiGatewayV2Event): Promise<ApiGatewayV2Res
   return result;
 }
 
-function toRequest(event: ApiGatewayV2Event): Request {
+/**
+ * Adapts the API Gateway v2 event to a Request. Payload format 2.0 delivers the
+ * request's cookies in `cookies`, not in `headers`, so they are joined back into
+ * the Cookie header (the OAuth relay's callback reads its browser binding there).
+ */
+export function toRequest(event: ApiGatewayV2Event): Request {
   const method = event.requestContext.http.method;
   // The Host header is the public domain the client actually addressed; the OAuth
   // gate derives the metadata URL from it, so it must be the real host, not the
@@ -100,14 +114,22 @@ function toRequest(event: ApiGatewayV2Event): Request {
   return new Request(`https://${host}${path}${query}`, init);
 }
 
-async function toResult(response: Response): Promise<ApiGatewayV2Result> {
+/**
+ * Adapts a Response to the API Gateway v2 result. Set-Cookie travels in
+ * `cookies`, one value per entry, as payload format 2.0 expects (the OAuth
+ * relay's browser binding uses it); a Set-Cookie folded into `headers` would be
+ * one comma-joined value, which a browser cannot split.
+ */
+export async function toResult(response: Response): Promise<ApiGatewayV2Result> {
   const headers: Record<string, string> = {};
   response.headers.forEach((value, key) => {
-    headers[key] = value;
+    if (key !== "set-cookie") headers[key] = value;
   });
+  const cookies = response.headers.getSetCookie();
   return {
     statusCode: response.status,
     headers,
+    ...(cookies.length > 0 ? { cookies } : {}),
     // The handler answers with buffered JSON (or a small problem/metadata
     // document), so text is the whole body and base64 is unnecessary.
     body: await response.text(),

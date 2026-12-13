@@ -81,6 +81,7 @@ jobs:
       - name: Package and deploy
         env:
           STACK: cogdepot-mcp-staging
+          STAGE: staging
         run: |
           set -euo pipefail
           ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
@@ -91,17 +92,46 @@ jobs:
             --s3-prefix mcp-server \
             --output-template-file "infra/sam/.packaged-staging.yaml"
 
-          # Parameters come from the stack itself rather than from this file.
-          # Two reasons: they include an ACM ARN, a Cognito issuer and an
-          # app-client id, none of which belong in a public repository; and a
-          # deploy should not be able to silently change configuration it was
-          # not asked to change. One array element per Key=Value so OAuthScopes,
-          # which contains spaces, survives.
+          # Parameters come from the stack itself rather than from this file,
+          # except OAuthPublicClientId, read from SSM below, and OAuthStateKey,
+          # always enabled. Two reasons: they
+          # include an ACM ARN, a Cognito issuer and an app-client id, none of
+          # which belong in a public repository; and a deploy should not be able
+          # to silently change configuration it was not asked to change. One
+          # array element per Key=Value so OAuthScopes, which contains spaces,
+          # survives.
           mapfile -t OVERRIDES < <(
             aws cloudformation describe-stacks --stack-name "$STACK" \
               --query 'Stacks[0].Parameters[].[ParameterKey,ParameterValue]' --output json \
               | jq -r '.[] | "\(.[0])=\(.[1])"'
           )
+
+          # The one parameter read from SSM rather than carried forward: the
+          # public agent client allowlisted apps are mapped to, which the cogDepot
+          # Terraform creates. A parameter that does not exist yet, or a read the
+          # role may not make, keeps the stack's current value (empty on a new
+          # stack), so a deploy before the apply still succeeds with the
+          # allowlist off. Neither the value nor the CLI's error is printed: an
+          # AccessDenied names the account id, and these logs are public.
+          if PUBLIC_CLIENT_ID=$(aws ssm get-parameter \
+              --name "/cogdepot/$STAGE/cognito_agent_public_client_id" \
+              --query Parameter.Value --output text 2>ssm-error.txt) && [ -n "$PUBLIC_CLIENT_ID" ]; then
+            mapfile -t OVERRIDES < <(printf '%s\n' "${OVERRIDES[@]}" | grep -v '^OAuthPublicClientId=' || true)
+            OVERRIDES+=("OAuthPublicClientId=$PUBLIC_CLIENT_ID")
+          elif grep -q ParameterNotFound ssm-error.txt; then
+            echo "The public agent client parameter does not exist yet; keeping the stack's value."
+          elif grep -q AccessDenied ssm-error.txt; then
+            echo "::warning::The deploy role may not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
+          else
+            echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
+          fi
+
+          # The relay's state key switch, always on, replacing any carried value.
+          # It attaches the state-key read policy and names the SecureString;
+          # relay mode itself stays off unless the function also has a public
+          # client id and reads a real key, so this turns nothing on alone.
+          mapfile -t OVERRIDES < <(printf '%s\n' "${OVERRIDES[@]}" | grep -v '^OAuthStateKey=' || true)
+          OVERRIDES+=("OAuthStateKey=enabled")
 
           aws cloudformation deploy \
             --template-file "infra/sam/.packaged-staging.yaml" \
@@ -140,6 +170,7 @@ jobs:
       - name: Package and deploy
         env:
           STACK: cogdepot-mcp-production
+          STAGE: production
         run: |
           set -euo pipefail
           ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
@@ -155,6 +186,33 @@ jobs:
               --query 'Stacks[0].Parameters[].[ParameterKey,ParameterValue]' --output json \
               | jq -r '.[] | "\(.[0])=\(.[1])"'
           )
+
+          # The one parameter read from SSM rather than carried forward: the
+          # public agent client allowlisted apps are mapped to, which the cogDepot
+          # Terraform creates. A parameter that does not exist yet, or a read the
+          # role may not make, keeps the stack's current value (empty on a new
+          # stack), so a deploy before the apply still succeeds with the
+          # allowlist off. Neither the value nor the CLI's error is printed: an
+          # AccessDenied names the account id, and these logs are public.
+          if PUBLIC_CLIENT_ID=$(aws ssm get-parameter \
+              --name "/cogdepot/$STAGE/cognito_agent_public_client_id" \
+              --query Parameter.Value --output text 2>ssm-error.txt) && [ -n "$PUBLIC_CLIENT_ID" ]; then
+            mapfile -t OVERRIDES < <(printf '%s\n' "${OVERRIDES[@]}" | grep -v '^OAuthPublicClientId=' || true)
+            OVERRIDES+=("OAuthPublicClientId=$PUBLIC_CLIENT_ID")
+          elif grep -q ParameterNotFound ssm-error.txt; then
+            echo "The public agent client parameter does not exist yet; keeping the stack's value."
+          elif grep -q AccessDenied ssm-error.txt; then
+            echo "::warning::The deploy role may not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
+          else
+            echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
+          fi
+
+          # The relay's state key switch, always on, replacing any carried value.
+          # It attaches the state-key read policy and names the SecureString;
+          # relay mode itself stays off unless the function also has a public
+          # client id and reads a real key, so this turns nothing on alone.
+          mapfile -t OVERRIDES < <(printf '%s\n' "${OVERRIDES[@]}" | grep -v '^OAuthStateKey=' || true)
+          OVERRIDES+=("OAuthStateKey=enabled")
 
           aws cloudformation deploy \
             --template-file "infra/sam/.packaged-production.yaml" \
