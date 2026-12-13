@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/client";
-import { InMemoryTransport, type AuthInfo, type McpHttpHandler } from "@modelcontextprotocol/server";
+import {
+  InMemoryTransport,
+  McpServer,
+  type AuthInfo,
+  type McpHttpHandler,
+} from "@modelcontextprotocol/server";
 
 import {
   apiKeyFromRequest,
@@ -9,7 +14,9 @@ import {
   gateWithOAuth,
   refuseBatches,
   refuseListen,
+  withoutListChanged,
 } from "./remote.js";
+import { buildServer } from "./core.js";
 import { resetFactsCacheForTesting } from "./facts.js";
 import { resetApiBaseUrlForTesting } from "./config.js";
 import {
@@ -179,6 +186,137 @@ describe("the handler", () => {
     const text = await response.text();
     expect(text).toContain("cogdepot");
     expect(text).toContain("2025-06-18");
+  });
+});
+
+describe("the list-change promise the hosted server does not make", () => {
+  // The deployment holds no stream open (subscriptions/listen is refused, and a
+  // GET is a 405), and its lists change only with a deploy, so no answer may
+  // tell a client it will hear about a list change.
+  const MODERN = "2026-07-28";
+  const LEGACY = "2025-11-25";
+  const clientInfo = { name: "remote-test", version: "0" };
+
+  const discoverRequest = (headers: Record<string, string> = {}) =>
+    new Request("http://localhost/", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": MODERN,
+        "mcp-method": "server/discover",
+        ...headers,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "server/discover",
+        params: {
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": MODERN,
+            "io.modelcontextprotocol/clientInfo": clientInfo,
+            "io.modelcontextprotocol/clientCapabilities": {},
+          },
+        },
+      }),
+    });
+
+  const initializeRequest = (headers: Record<string, string> = {}) =>
+    new Request("http://localhost/", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...headers,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: LEGACY, capabilities: {}, clientInfo },
+      }),
+    });
+
+  /**
+   * The JSON-RPC result of a one-message answer. The modern leg answers plain
+   * JSON; the legacy leg frames its one response as an event stream, so the
+   * message is its `data:` line. An error answer has no result and fails here,
+   * so the capability checks below can never pass on a refusal.
+   */
+  async function resultOf(response: Response): Promise<Record<string, unknown>> {
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    const json = text.trimStart().startsWith("{") ? text : (/^data: (.+)$/m.exec(text)?.[1] ?? "");
+    const message = JSON.parse(json) as { result?: Record<string, unknown> };
+    expect(message.result).toBeDefined();
+    return message.result ?? {};
+  }
+
+  /** Each list surface is declared, and no capability promises a list change. */
+  function expectNoListChangedPromise(result: Record<string, unknown>) {
+    const capabilities = result["capabilities"] as Record<string, unknown>;
+    for (const name of ["tools", "resources", "prompts"]) {
+      expect(capabilities[name], name).toEqual({ listChanged: false });
+    }
+    for (const [name, entry] of Object.entries(capabilities)) {
+      expect((entry as Record<string, unknown>)["listChanged"], name).not.toBe(true);
+    }
+  }
+
+  const stubOAuthEnv = () => {
+    vi.stubEnv("COGDEPOT_OAUTH_ISSUER", "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_x");
+    vi.stubEnv("COGDEPOT_OAUTH_CLIENT_ID", "client");
+    vi.stubEnv("COGDEPOT_OAUTH_RESOURCE", "https://mcp.cogdepot.com/");
+  };
+
+  const modes: Array<[string, () => void, Record<string, string>]> = [
+    ["the static-header server with no key", () => {}, {}],
+    ["the static-header server with a key", () => {}, { authorization: "Bearer a-real-looking-key" }],
+    ["the OAuth server with no token, the production path", stubOAuthEnv, {}],
+  ];
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each(modes)(
+    `answers a ${MODERN} server/discover from %s with listChanged false throughout`,
+    async (_, setUp, headers) => {
+      setUp();
+
+      const result = await resultOf(await createRemoteHandler().fetch(discoverRequest(headers)));
+
+      expect(result["supportedVersions"]).toContain(MODERN);
+      expectNoListChangedPromise(result);
+    },
+  );
+
+  it.each(modes)(
+    `answers a ${LEGACY} initialize from %s with listChanged false throughout`,
+    async (_, setUp, headers) => {
+      setUp();
+
+      const result = await resultOf(await createRemoteHandler().fetch(initializeRequest(headers)));
+
+      expect(result["protocolVersion"]).toBe(LEGACY);
+      expectNoListChangedPromise(result);
+    },
+  );
+
+  it("declares no surface the server does not serve", () => {
+    const bare = new McpServer({ name: "bare", version: "0" });
+
+    withoutListChanged(bare);
+
+    expect(bare.server.getCapabilities()).toEqual({});
+  });
+
+  it("leaves the stdio build's capabilities as the SDK sets them", () => {
+    // The stdio entrypoint calls buildServer directly; only the hosted
+    // factories withdraw the promise.
+    const capabilities = buildServer(undefined, undefined, "local").server.getCapabilities();
+
+    expect(capabilities.tools?.listChanged).toBe(true);
   });
 });
 

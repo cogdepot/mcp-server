@@ -1,7 +1,8 @@
 /**
  * The remote HTTP entrypoint - the sibling to stdio.ts that core.ts was written
- * to allow. `buildServer` is reused untouched; only the transport and where the
- * credential comes from differ.
+ * to allow. `buildServer` is reused untouched; the transport and where the
+ * credential comes from differ, and the hosted server withdraws the list-change
+ * promise the SDK makes (see withoutListChanged).
  *
  * It serves in one of two modes, chosen once at startup by whether the OAuth
  * environment is set:
@@ -33,8 +34,10 @@ import {
   type AuthInfo,
   type McpHandlerRequestOptions,
   type McpHttpHandler,
+  type McpServer,
 } from "@modelcontextprotocol/server";
 
+import type { Credential } from "./client.js";
 import { resolveApiBaseUrl, setApiBaseUrl } from "./config.js";
 import { buildServer } from "./core.js";
 import { setStageKey } from "./stage-key.js";
@@ -88,18 +91,51 @@ export function apiKeyFromRequest(request: Request): string | undefined {
  * environment variable decides it for stdio. No key means the keyless server,
  * not an error.
  */
-export function buildServerForRequest(request: Request | undefined) {
+export function buildServerForRequest(request: Request | undefined): McpServer {
+  return buildRemoteServer(request ? apiKeyFromRequest(request) : undefined);
+}
+
+/**
+ * Builds the hosted server for one credential. Both modes' factories build
+ * through here, so the two cannot advertise different capabilities.
+ */
+function buildRemoteServer(credential: string | Credential | undefined): McpServer {
   // REMOTE_USER_AGENT, not the local default: this process is mcp.cogdepot.com
   // serving many callers, and counting it as an install would overstate one
   // number and hide the other. The inbound caller's own user-agent is never
   // forwarded - only the credential is read off the request.
   // "hosted": this process's address is shared by every caller, so it never
   // registers a keyless want - see tools-wants.ts.
-  return buildServer(
-    request ? apiKeyFromRequest(request) : undefined,
-    REMOTE_USER_AGENT,
-    "hosted",
-  );
+  return withoutListChanged(buildServer(credential, REMOTE_USER_AGENT, "hosted"));
+}
+
+/** The capability entries the SDK marks `listChanged: true` on its own. */
+const LIST_CAPABILITIES = ["tools", "resources", "prompts"] as const;
+
+/**
+ * Withdraws the list-change promise from the capabilities a hosted server
+ * advertises, and returns the same server.
+ *
+ * The SDK sets `listChanged: true` on tools, resources and prompts as soon as
+ * the first of each is registered. That tells a client it will hear when a list
+ * changes, and this deployment cannot say so: the notice would travel on the
+ * `subscriptions/listen` stream, which refuseListen answers with an error, or on
+ * a standalone GET stream, which the stateless handler never opens. Nor is there
+ * anything to say: the lists change only with a deploy. The `server/discover`
+ * and `initialize` answers both read these capabilities, so both carry `false`.
+ *
+ * Only an entry the server already declares is touched, so this never
+ * advertises a surface the server does not serve. The stdio build does not come
+ * through here and keeps the SDK's default. Must run before the server
+ * connects; the SDK refuses a capability change after that.
+ */
+export function withoutListChanged(server: McpServer): McpServer {
+  const declared = server.server.getCapabilities();
+  for (const name of LIST_CAPABILITIES) {
+    const entry = declared[name];
+    if (entry) server.server.registerCapabilities({ [name]: { ...entry, listChanged: false } });
+  }
+  return server;
 }
 
 /**
@@ -144,11 +180,7 @@ export function createRemoteHandler(): McpHttpHandler {
   // the keyless server.
   const inner = createMcpHandler(
     (ctx) =>
-      buildServer(
-        ctx.authInfo ? { kind: "bearer", value: ctx.authInfo.token } : undefined,
-        REMOTE_USER_AGENT,
-        "hosted",
-      ),
+      buildRemoteServer(ctx.authInfo ? { kind: "bearer", value: ctx.authInfo.token } : undefined),
     HANDLER_OPTIONS,
   );
   // Inside the gate, so the gate's own OAuth routes keep their form bodies, and a

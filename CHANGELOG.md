@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The hosted server no longer promises list-change notices it cannot send.**
+  Its `server/discover` and `initialize` answers declared `listChanged: true` for
+  tools, resources and prompts, the SDK's default, while the stream such a notice
+  would travel on is refused: `subscriptions/listen` is answered with `-32601`.
+  They now declare `listChanged: false`. The lists change only with a release, so
+  no notice is lost. The local stdio server is unchanged.
+
 ## 0.9.1 - 2026-12-12
 
 No tool, prompt or resource was added or removed, and no tool behaves differently.

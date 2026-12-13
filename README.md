@@ -383,13 +383,17 @@ nothing to sign in with.
 The server also runs over HTTP, not only stdio, and is deployed that way: a
 Lambda (`src/lambda.ts`) behind API Gateway and a custom domain answers the same
 MCP protocol the stdio build does. `src/remote.ts` reuses the same tool-building
-core; the transport, and where the credential comes from, are the only
-differences. A request with no credential still answers the keyless discovery
+core; what differs is the transport, where the credential comes from, and the
+stream-related answers below. A request with no credential still answers the keyless discovery
 tools, exactly as the stdio build does, unless the deployment requires sign-in
 (below). Each POST carries one message: a JSON-RPC
 batch is refused with a `400`, and a body over 128 KiB with a `413`. A
 `subscriptions/listen` request is answered with a JSON-RPC `-32601` error (in a
-`200` response), because the deployment cannot hold a stream open.
+`200` response), because the deployment cannot hold a stream open. For the same
+reason its `server/discover` and `initialize` answers declare `listChanged: false`
+for tools, resources and prompts: no stream could carry a list-change notice,
+and the lists change only with a deploy. The stdio build keeps the SDK's
+`listChanged: true`.
 
 It serves in one of two modes, chosen once at startup by whether the
 `COGDEPOT_OAUTH_*` environment is set:
