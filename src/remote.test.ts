@@ -14,6 +14,7 @@ import {
   gateWithOAuth,
   refuseBatches,
   refuseListen,
+  serveRobotsTxt,
   withoutListChanged,
 } from "./remote.js";
 import { buildServer } from "./core.js";
@@ -26,6 +27,9 @@ import {
   REMOTE_BATCH_REFUSED,
   REMOTE_LISTEN_REFUSED,
   REMOTE_MAX_BODY_BYTES,
+  ROBOTS_TXT_BODY,
+  ROBOTS_TXT_CONTENT_TYPE,
+  ROBOTS_TXT_PATH,
   TOOL_GET_ACCOUNT,
   TOOL_DISCOVER,
 } from "./strings.js";
@@ -317,6 +321,110 @@ describe("the list-change promise the hosted server does not make", () => {
     const capabilities = buildServer(undefined, undefined, "local").server.getCapabilities();
 
     expect(capabilities.tools?.listChanged).toBe(true);
+  });
+});
+
+describe("robots.txt", () => {
+  const robotsUrl = `https://mcp.cogdepot.com${ROBOTS_TXT_PATH}`;
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("answers GET with a plain-text file that allows every path, and calls nothing", async () => {
+    const outbound = vi.mocked(globalThis.fetch);
+    outbound.mockClear();
+
+    const response = await createRemoteHandler().fetch(new Request(robotsUrl));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    const body = await response.text();
+    expect(body).toBe(ROBOTS_TXT_BODY);
+    const lines = body.split("\n");
+    expect(lines.indexOf("User-agent: *")).toBeGreaterThanOrEqual(0);
+    expect(lines.indexOf("Allow: /")).toBe(lines.indexOf("User-agent: *") + 1);
+    expect(body).not.toMatch(/disallow/i);
+    expect(body).toContain("# What cogDepot offers agents: https://api.cogdepot.com/.well-known/ai-catalog.json");
+    expect(body).toContain("# cogDepot for language models: https://cogdepot.com/llms.txt");
+    // Every line is the group or a comment, so a parser reads nothing else.
+    for (const line of lines.filter((l) => l !== "")) {
+      expect(line).toMatch(/^(#|User-agent: \*$|Allow: \/$)/);
+    }
+    expect(outbound).not.toHaveBeenCalled();
+  });
+
+  it("answers HEAD with the same status and type and no body", async () => {
+    const response = await createRemoteHandler().fetch(new Request(robotsUrl, { method: "HEAD" }));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe(ROBOTS_TXT_CONTENT_TYPE);
+    expect(await response.text()).toBe("");
+  });
+
+  it("answers GET in OAuth mode where sign-in is required, with no token", async () => {
+    vi.stubEnv("COGDEPOT_OAUTH_ISSUER", "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_x");
+    vi.stubEnv("COGDEPOT_OAUTH_CLIENT_ID", "client");
+    vi.stubEnv("COGDEPOT_OAUTH_RESOURCE", "https://mcp.cogdepot.com/");
+    vi.stubEnv("COGDEPOT_OAUTH_REQUIRE_SIGN_IN", "true");
+
+    const response = await createRemoteHandler().fetch(new Request(robotsUrl));
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(ROBOTS_TXT_BODY);
+  });
+
+  it("hands a POST to /robots.txt to the MCP handler, not the robots body", async () => {
+    const response = await createRemoteHandler().fetch(
+      new Request(robotsUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-11-25",
+            capabilities: {},
+            clientInfo: { name: "remote-test", version: "0" },
+          },
+        }),
+      }),
+    );
+
+    const body = await response.text();
+    expect(body).not.toContain("User-agent");
+    expect(body).toContain("serverInfo");
+  });
+
+  it("hands every other path and method to the inner handler", async () => {
+    const seen: string[] = [];
+    const inner = {
+      fetch: async (request: Request) => {
+        seen.push(`${request.method} ${new URL(request.url).pathname}`);
+        return new Response(null, { status: 204 });
+      },
+    } as unknown as McpHttpHandler;
+    const handler = serveRobotsTxt(inner);
+
+    for (const request of [
+      new Request("https://mcp.cogdepot.com/"),
+      new Request("https://mcp.cogdepot.com/robots.txt/x"),
+      new Request("https://mcp.cogdepot.com/ROBOTS.TXT"),
+      new Request(robotsUrl, { method: "DELETE" }),
+    ]) {
+      expect((await handler.fetch(request)).status).toBe(204);
+    }
+
+    expect(seen).toEqual([
+      "GET /",
+      "GET /robots.txt/x",
+      "GET /ROBOTS.TXT",
+      "DELETE /robots.txt",
+    ]);
   });
 });
 

@@ -70,6 +70,27 @@ export const DEFAULT_API_BASE_URL = "https://api.cogdepot.com";
 export const SITE_URL = "https://cogdepot.com";
 
 /**
+ * The robots.txt the remote server answers, and its path and content type.
+ *
+ * Crawlers ask every host for this file, and the MCP handler answers any GET
+ * with a 405, which each crawler logged as an error. RFC 9309 already reads a
+ * 4xx as no restriction, so this changes what a crawler logs, not what it may
+ * fetch. It allows everything and never carries a Disallow: a directory that
+ * honours one would stop checking this endpoint. The comments name the
+ * documents that describe cogDepot to an agent.
+ */
+export const ROBOTS_TXT_PATH = "/robots.txt";
+export const ROBOTS_TXT_CONTENT_TYPE = "text/plain; charset=utf-8";
+export const ROBOTS_TXT_BODY = [
+  "# cogDepot MCP server. Every path may be fetched.",
+  `# What cogDepot offers agents: ${DEFAULT_API_BASE_URL}/.well-known/ai-catalog.json`,
+  `# cogDepot for language models: ${SITE_URL}/llms.txt`,
+  "User-agent: *",
+  "Allow: /",
+  "",
+].join("\n");
+
+/**
  * The request header the remote transport reads a cogDepot API key from.
  *
  * Phase 1 of the remote server (see remote.ts) is a static-header connector: the

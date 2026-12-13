@@ -384,7 +384,7 @@ The server also runs over HTTP, not only stdio, and is deployed that way: a
 Lambda (`src/lambda.ts`) behind API Gateway and a custom domain answers the same
 MCP protocol the stdio build does. `src/remote.ts` reuses the same tool-building
 core; what differs is the transport, where the credential comes from, and the
-stream-related answers below. A request with no credential still answers the keyless discovery
+few HTTP answers below. A request with no credential still answers the keyless discovery
 tools, exactly as the stdio build does, unless the deployment requires sign-in
 (below). Each POST carries one message: a JSON-RPC
 batch is refused with a `400`, and a body over 128 KiB with a `413`. A
@@ -393,7 +393,11 @@ batch is refused with a `400`, and a body over 128 KiB with a `413`. A
 reason its `server/discover` and `initialize` answers declare `listChanged: false`
 for tools, resources and prompts: no stream could carry a list-change notice,
 and the lists change only with a deploy. The stdio build keeps the SDK's
-`listChanged: true`.
+`listChanged: true`. `GET` and `HEAD /robots.txt` answer `200` with a
+`text/plain` file, `User-agent: *` and `Allow: /` and never a `Disallow`, whose
+comments name the agent catalog and `llms.txt`, in both modes and without a token
+even where sign-in is required. A `POST` to `/robots.txt` is an MCP message like
+any other.
 
 It serves in one of two modes, chosen once at startup by whether the
 `COGDEPOT_OAUTH_*` environment is set:

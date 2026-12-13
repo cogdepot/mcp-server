@@ -10,6 +10,13 @@
   would travel on is refused: `subscriptions/listen` is answered with `-32601`.
   They now declare `listChanged: false`. The lists change only with a release, so
   no notice is lost. The local stdio server is unchanged.
+- **The hosted server answers `GET /robots.txt` with a `200`.** It answered `405`,
+  as it does any `GET` the MCP handler meets, so every crawler that asked logged an
+  error. `GET` and `HEAD /robots.txt` now answer `200` with a `text/plain` file:
+  `User-agent: *` and `Allow: /`, never a `Disallow`, and comments naming
+  `https://api.cogdepot.com/.well-known/ai-catalog.json` and
+  `https://cogdepot.com/llms.txt`. It is served without a token in either mode. A
+  `POST` to the path is still an MCP message.
 
 ## 0.9.1 - 2026-12-12
 

@@ -60,6 +60,9 @@ import {
   REMOTE_MAX_BODY_BYTES,
   REMOTE_SIGN_IN_REQUIRED,
   REMOTE_USER_AGENT,
+  ROBOTS_TXT_BODY,
+  ROBOTS_TXT_CONTENT_TYPE,
+  ROBOTS_TXT_PATH,
 } from "./strings.js";
 
 /**
@@ -167,9 +170,11 @@ export function createRemoteHandler(): McpHttpHandler {
 
   if (!oauth) {
     // OAuth not configured: the Phase 1 static-header transport, unchanged.
-    return refuseListen(
-      refuseBatches(
-        createMcpHandler((ctx) => buildServerForRequest(ctx.requestInfo), HANDLER_OPTIONS),
+    return serveRobotsTxt(
+      refuseListen(
+        refuseBatches(
+          createMcpHandler((ctx) => buildServerForRequest(ctx.requestInfo), HANDLER_OPTIONS),
+        ),
       ),
     );
   }
@@ -186,7 +191,10 @@ export function createRemoteHandler(): McpHttpHandler {
   // Inside the gate, so the gate's own OAuth routes keep their form bodies, and a
   // request with no token still reaches these checks on its way to the keyless server.
   // A sign-in-required deployment challenges an anonymous listen before it is refused.
-  return gateWithOAuth(refuseListen(refuseBatches(inner)), oauth, createCognitoVerifier(oauth));
+  // robots.txt sits outside the gate: the file is public, so no token is asked for it.
+  return serveRobotsTxt(
+    gateWithOAuth(refuseListen(refuseBatches(inner)), oauth, createCognitoVerifier(oauth)),
+  );
 }
 
 /**
@@ -304,6 +312,32 @@ const JSON_RPC_INVALID_REQUEST = -32600;
 
 /** The JSON-RPC 2.0 error code for a method the server does not offer. */
 const JSON_RPC_METHOD_NOT_FOUND = -32601;
+
+/**
+ * Answers `GET` and `HEAD /robots.txt` with a plain-text file that allows every
+ * path, and hands every other request to the inner handler.
+ *
+ * The MCP handler answers a GET to any path with a 405, and crawlers ask every
+ * host for this file, so each of them logged an error. It is served beside the
+ * gate's metadata routes but outside the gate, in both modes, so a deployment
+ * that requires sign-in serves it without a token too. A POST to the path is an
+ * MCP message like any other and goes to the inner handler.
+ */
+export function serveRobotsTxt(inner: McpHttpHandler): McpHttpHandler {
+  return {
+    ...inner,
+    fetch: async (request, options) => {
+      const isRead = request.method === "GET" || request.method === "HEAD";
+      if (isRead && new URL(request.url).pathname === ROBOTS_TXT_PATH) {
+        return new Response(request.method === "HEAD" ? null : ROBOTS_TXT_BODY, {
+          status: 200,
+          headers: { "content-type": ROBOTS_TXT_CONTENT_TYPE },
+        });
+      }
+      return inner.fetch(request, options);
+    },
+  };
+}
 
 /** The minimal verifier the gate needs; *createCognitoVerifier* satisfies it. */
 interface AccessTokenVerifier {
