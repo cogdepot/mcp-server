@@ -393,7 +393,7 @@ yet; **"Use your own OAuth client"**, with a client id and secret registered wit
 cogDepot, works either way. "Register automatically" still has nothing to sign in
 with, because the metadata advertises no `registration_endpoint`.
 
-**Cursor is not supported yet.** Its `mcp.json` can carry a static OAuth client
+**Cursor is not supported yet.** Its `mcp.json` may carry a static OAuth client
 id, but Cursor finishes sign-in on its own callback address, and the public app
 client accepts only Claude's two callback addresses and this server's own, so
 the flow cannot complete for Cursor whatever Cursor's settings allow. Cursor's
@@ -522,7 +522,8 @@ stack parameter `OAuthPublicClientId`, which the template hands the function as
 `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID`. A parameter that does not exist yet leaves the
 stack's current value, empty on a new stack, so a deploy before the Terraform
 apply still succeeds with the allowlist off. So does a read the role is not
-allowed to make, with a warning in the job log: the deploy role in `iam_mcp.tf`
+allowed to make, with a warning in the job log that names the parameter but not
+the error, which would carry the account id: the deploy role in `iam_mcp.tf`
 needs `ssm:GetParameter` on that one parameter before the read can succeed. Until
 then, set it with `OAuthPublicClientId=<id>` in the manual deploy below.
 

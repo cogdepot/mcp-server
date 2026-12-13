@@ -106,3 +106,17 @@ describe("the public agent client id reaches the function", () => {
     expect(WORKFLOW.split("grep -q ParameterNotFound ssm-error.txt")).toHaveLength(3);
   });
 });
+
+describe("the deploy log stays free of the account id", () => {
+  const WORKFLOW = readFileSync(".github/workflows/deploy.yml", "utf8").replace(/\r\n/g, "\n");
+
+  it("classifies a failed SSM read without printing the CLI's error, which names the account", () => {
+    // An AccessDenied message carries the role and parameter ARNs, account id
+    // included, and this repository's Actions logs are public.
+    for (const line of WORKFLOW.split("\n").filter((l) => /\becho\b/.test(l))) {
+      expect(line).not.toContain("ssm-error.txt");
+    }
+    expect(WORKFLOW).not.toMatch(/cat ssm-error\.txt|head -c \d+ ssm-error\.txt/);
+    expect(WORKFLOW.split("grep -q AccessDenied ssm-error.txt")).toHaveLength(3);
+  });
+});

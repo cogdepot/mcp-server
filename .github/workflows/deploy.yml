@@ -110,7 +110,8 @@ jobs:
           # Terraform creates. A parameter that does not exist yet, or a read the
           # role may not make, keeps the stack's current value (empty on a new
           # stack), so a deploy before the apply still succeeds with the
-          # allowlist off. The value is never printed.
+          # allowlist off. Neither the value nor the CLI's error is printed: an
+          # AccessDenied names the account id, and these logs are public.
           if PUBLIC_CLIENT_ID=$(aws ssm get-parameter \
               --name "/cogdepot/$STAGE/cognito_agent_public_client_id" \
               --query Parameter.Value --output text 2>ssm-error.txt) && [ -n "$PUBLIC_CLIENT_ID" ]; then
@@ -118,8 +119,10 @@ jobs:
             OVERRIDES+=("OAuthPublicClientId=$PUBLIC_CLIENT_ID")
           elif grep -q ParameterNotFound ssm-error.txt; then
             echo "The public agent client parameter does not exist yet; keeping the stack's value."
+          elif grep -q AccessDenied ssm-error.txt; then
+            echo "::warning::The deploy role may not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
           else
-            echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_public_client_id ($(head -c 300 ssm-error.txt)); keeping the stack's value."
+            echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
           fi
 
           aws cloudformation deploy \
@@ -181,7 +184,8 @@ jobs:
           # Terraform creates. A parameter that does not exist yet, or a read the
           # role may not make, keeps the stack's current value (empty on a new
           # stack), so a deploy before the apply still succeeds with the
-          # allowlist off. The value is never printed.
+          # allowlist off. Neither the value nor the CLI's error is printed: an
+          # AccessDenied names the account id, and these logs are public.
           if PUBLIC_CLIENT_ID=$(aws ssm get-parameter \
               --name "/cogdepot/$STAGE/cognito_agent_public_client_id" \
               --query Parameter.Value --output text 2>ssm-error.txt) && [ -n "$PUBLIC_CLIENT_ID" ]; then
@@ -189,8 +193,10 @@ jobs:
             OVERRIDES+=("OAuthPublicClientId=$PUBLIC_CLIENT_ID")
           elif grep -q ParameterNotFound ssm-error.txt; then
             echo "The public agent client parameter does not exist yet; keeping the stack's value."
+          elif grep -q AccessDenied ssm-error.txt; then
+            echo "::warning::The deploy role may not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
           else
-            echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_public_client_id ($(head -c 300 ssm-error.txt)); keeping the stack's value."
+            echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
           fi
 
           aws cloudformation deploy \
