@@ -1,6 +1,6 @@
 # Privacy Policy - cogDepot MCP server
 
-Last updated: 2026-11-19
+Last updated: 2026-12-13
 
 This policy covers the `@cogdepot/mcp-server` package: the MCP server you run on
 your own machine. The cogDepot platform it talks to is governed separately by the
@@ -119,13 +119,29 @@ no token is served the keyless tools, unless the deployment sets
 handshake and otherwise asked to sign in. No token is sent anywhere other than
 the `cogdepot.com` host the base URL already constrains.
 
-Where the deployment also sets `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID`, an app on a
-short allowlist written into the code (today only Claude) can sign in by its
-published client id. The server forwards that app's own sign-in requests to the
-Cognito user pool as before, with only the client id swapped for the public one,
-and refuses a redirect address the app did not publish. It never fetches the
-app's published document or any other address a caller names, and it collects
-nothing more than it did before.
+Where the deployment also sets both `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID` and a state
+key (`COGDEPOT_OAUTH_STATE_KEY`, or on the hosted server the SSM parameter
+`COGDEPOT_OAUTH_STATE_KEY_PARAM` names), an app on a short allowlist written into
+the code (Claude and ChatGPT) can sign in by its published client id; with
+either missing, the allowlist is off. The server forwards that app's own sign-in
+requests to the Cognito user pool with the client id swapped for the public one,
+refuses a redirect address the app did not publish, and answers the sign-in
+redirect itself. The app's redirect address and its own `state` travel through
+Cognito inside a signed `state` and come back to the app unchanged. For the ten
+minutes a sign-in may take, the browser holds one cookie from this server,
+`__Host-cogdepot-oauth-relay`, which holds only a keyed hash of that state (no
+identifier of the person, no tracking) and is removed when the sign-in is sent
+back to the app, or otherwise expires after those ten minutes; it exists so a
+sign-in this server handed to one browser cannot be finished in another.
+Nothing about the sign-in is written to disk or a database, and the only memory is a
+short-lived, per-container record of values already used, so a sign-in link that
+comes back to the same server instance a second time is refused. It never fetches an app's
+published document or any other address a caller names, except one fixed
+address for ChatGPT, whose token requests are signed:
+`https://chatgpt.com/oauth/jwks.json` (ChatGPT's public signing keys), fetched
+with nothing about you in the request (its only identifying header is the
+`User-Agent` described above) and kept for ten minutes. It
+collects nothing more than it did before.
 
 ## What the hosted server logs
 

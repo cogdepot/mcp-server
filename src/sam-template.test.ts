@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   OAUTH_AUTHORIZATION_SERVER_PATH,
   OAUTH_AUTHORIZE_PATH,
+  OAUTH_CALLBACK_PATH,
   OAUTH_PROTECTED_RESOURCE_PATH,
   OAUTH_TOKEN_PATH,
 } from "./strings.js";
@@ -11,7 +12,7 @@ import {
 /**
  * Ties the SAM template's OAuth throttle buckets to the paths this server serves.
  *
- * The four sign-in routes have their own route keys and RouteSettings so a
+ * The five sign-in routes have their own route keys and RouteSettings so a
  * flood on the MCP catch-all cannot 429 an operator's sign-in (cogDepot
  * api-check M1). Nothing else checks that wiring: `sam validate` sees a valid
  * template whether or not its paths match the handler, and a renamed path
@@ -55,6 +56,7 @@ describe("SAM template OAuth routes", () => {
     OAUTH_AUTHORIZATION_SERVER_PATH,
     OAUTH_AUTHORIZE_PATH,
     OAUTH_TOKEN_PATH,
+    OAUTH_CALLBACK_PATH,
   ];
 
   it("declares a route and a throttle bucket for every OAuth path the server serves", () => {
@@ -118,5 +120,26 @@ describe("the deploy log stays free of the account id", () => {
     }
     expect(WORKFLOW).not.toMatch(/cat ssm-error\.txt|head -c \d+ ssm-error\.txt/);
     expect(WORKFLOW.split("grep -q AccessDenied ssm-error.txt")).toHaveLength(3);
+  });
+});
+
+describe("the OAuth relay's state key", () => {
+  // Off by default, so a deploy before cogDepot's Terraform creates the read
+  // policy attaches nothing that does not exist and the stack does not roll back.
+  it("is a switch that defaults to disabled", () => {
+    expect(TEMPLATE).toMatch(
+      /\n {2}OAuthStateKey:\n {4}Type: String\n {4}Default: disabled\n {4}AllowedValues: \[disabled, enabled\]\n/,
+    );
+    expect(TEMPLATE).toContain("HasOAuthStateKey: !Equals [!Ref OAuthStateKey, enabled]");
+  });
+
+  it("attaches the read policy and names the parameter only when enabled, never the key itself", () => {
+    expect(TEMPLATE).toMatch(
+      /- !If\n\s+- HasOAuthStateKey\n\s+- !Sub arn:\$\{AWS::Partition\}:iam::\$\{AWS::AccountId\}:policy\/cogdepot-mcp-\$\{Stage\}-oauth-state-key-read\n\s+- !Ref AWS::NoValue\n/,
+    );
+    expect(TEMPLATE).toMatch(
+      /COGDEPOT_OAUTH_STATE_KEY_PARAM: !If\n\s+- HasOAuthStateKey\n\s+- !Sub \/cogdepot\/\$\{Stage\}\/mcp_oauth_state_key\n\s+- ""\n/,
+    );
+    expect(TEMPLATE).not.toMatch(/COGDEPOT_OAUTH_STATE_KEY:/);
   });
 });

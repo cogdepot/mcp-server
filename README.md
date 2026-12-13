@@ -91,9 +91,10 @@ The `COGDEPOT_OAUTH_*` variables are for the **remote HTTP server only** (`npm r
 |---|---|---|
 | `COGDEPOT_OAUTH_ISSUER` | no | The Cognito user-pool issuer whose access tokens the remote server accepts, e.g. `https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXX`. https only |
 | `COGDEPOT_OAUTH_CLIENT_ID` | no | The app-client id a presented token's `client_id` claim must equal - the binding that stands in for the absent `aud` on a Cognito access token |
-| `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID` | no | A second, public app client (no secret, PKCE) that an allowlisted app's published client id is mapped to on `/oauth/authorize` and `/oauth/token`; a token issued to it is accepted too. Set, the authorization-server metadata advertises `client_id_metadata_document_supported` and the `none` auth method; unset, the allowlist is off and nothing changes. Set with OAuth unset is refused at startup |
+| `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID` | no | A second, public app client (no secret, PKCE) that an allowlisted app's published client id is mapped to on `/oauth/authorize` and `/oauth/token`; a token issued to it is accepted too. It turns the allowlist on only together with a state key (relay mode); alone, the allowlist is off and only that token acceptance changes; unset, nothing changes. Set with OAuth unset is refused at startup |
 | `COGDEPOT_OAUTH_RESOURCE` | no | This server's own resource identifier, published in the protected-resource-metadata document a `401` points clients at. https only |
 | `COGDEPOT_OAUTH_SCOPES` | no | Space- or comma-separated scopes advertised as available, e.g. `cogdepot/read cogdepot/trade:finalize`. Advertised only; cogDepot itself is the authority on which scope each action requires |
+| `COGDEPOT_OAUTH_STATE_KEY` | no | The OAuth relay's state key, as a value, for a local remote server: at least 32 characters, which turn on relay mode (the relay's own callback, below) where a public client id is also set. Shorter, empty or Terraform's `PLACEHOLDER_SET_MANUALLY` means no key, and relay mode stays off. Never logged. The hosted server takes `COGDEPOT_OAUTH_STATE_KEY_PARAM` instead |
 | `COGDEPOT_OAUTH_REQUIRE_SIGN_IN` | no | `true` refuses a request with no token, except the handshake, with a sign-in challenge instead of serving the keyless tools. `false` or unset keeps the keyless tools for anonymous callers. Any other value, or `true` with OAuth unset, is refused at startup. The template sets it on staging only |
 
 The hosted server does not take `COGDEPOT_STAGE_KEY` as a value. It takes
@@ -103,6 +104,22 @@ function's configuration. The template sets it on staging only, to
 `/cogdepot/staging/STAGING_URL_PREFIX`. A failed read fails that request and is
 retried on the next one, rather than serving without the key. Production leaves it
 empty and reads nothing.
+
+The OAuth relay's state key works the same way, with one difference.
+`COGDEPOT_OAUTH_STATE_KEY_PARAM` names the SecureString
+`/cogdepot/<stage>/mcp_oauth_state_key`, set by the template only once the stack
+parameter `OAuthStateKey` is `enabled` (see [Deploying the remote
+server](#deploying-the-remote-server)), and the key is read at the first request.
+A failed read does **not** fail the request: relay mode stays off, the failure is
+logged with the parameter's name and the error's name, and the next request a
+minute later tries again. A read that returns no usable key (empty, Terraform's
+placeholder, or under 32 characters) also leaves relay mode off, logged once with
+the parameter's name, and is not read again. A key that has been read is kept for
+the life of the container, so a key written or rotated later reaches only
+containers that start after it (a deploy that updates the function starts fresh
+ones). While old and new keys are both live, a sign-in that starts on one
+container and returns to another can be refused. Without relay mode the
+published-identity allowlist is off (see [Remote server](#remote-server)).
 
 ## Tools
 
@@ -378,24 +395,95 @@ but "Sign in now" is still the setting to use.
 **For the OAuth client, choose "Use Claude's published identity".** Sign-in runs
 on a Cognito user pool, which accepts only client ids registered in advance and
 does not read client metadata documents. So the server keeps a short allowlist in
-`src/oauth.ts`, today one entry: Claude's published document
-`https://claude.ai/oauth/mcp-oauth-client-metadata`, pinned as read on 2026-12-13
-with its one redirect address `https://claude.ai/api/mcp/auth_callback` and the
-`none` auth method (no secret; PKCE protects the code). Where the deployment sets
-`COGDEPOT_OAUTH_PUBLIC_CLIENT_ID`, the authorization-server metadata advertises
-`client_id_metadata_document_supported` and `none`, the two things Claude checks
-before offering this option, and `/oauth/authorize` and `/oauth/token` swap that
-URL for the id of a public app client in the pool. A redirect address the
-document does not list is refused, and the document itself is never fetched: the
-server requests no address a caller names. Any other client id goes through
-untouched. If the option is refused, the deployment has not set the public client
-yet; **"Use your own OAuth client"**, with a client id and secret registered with
-cogDepot, works either way. "Register automatically" still has nothing to sign in
-with, because the metadata advertises no `registration_endpoint`.
+`src/oauth.ts`, each entry pinned from the app's published document as read on
+2026-12-13, which is never fetched: the server requests no address a caller
+names.
+
+- Claude: `https://claude.ai/oauth/mcp-oauth-client-metadata`, redirect
+  `https://claude.ai/api/mcp/auth_callback`, auth method `none` (no secret; PKCE
+  protects the code).
+- ChatGPT: `https://chatgpt.com/oauth/client.json`, redirect
+  `https://chatgpt.com/connector_platform_oauth_redirect`, auth method
+  `private_key_jwt`, keys at its `jwks_uri` `https://chatgpt.com/oauth/jwks.json`.
+  ChatGPT needs no option chosen: it uses this identity on its own when the
+  server advertises the `iss` support below.
+
+**The allowlist is on only in relay mode**, where the deployment has both a public
+app client id (`COGDEPOT_OAUTH_PUBLIC_CLIENT_ID`) and a state key
+(`COGDEPOT_OAUTH_STATE_KEY`, or the SSM parameter the hosted server reads). Then
+every allowlisted sign-in goes through this server's own callback, and the
+public app client in the pool accepts no other callback, so Cognito never sends
+a code straight to an app:
+
+1. `/oauth/authorize` checks the app's `redirect_uri` against its pinned list and
+   requires a code flow with one S256 PKCE challenge (anything else is a `400`
+   answered in place). It sends Cognito a query built from a fixed list: the
+   public client id, this server's callback `<resource>/oauth/callback`, the
+   app's scope and PKCE challenge, `prompt=login`, and a `state` that carries the
+   app's client id, redirect and own `state`, a time and a random nonce, signed
+   HMAC-SHA256 with the state key. Every other parameter the app sent is dropped
+   from that query, `identity_provider` among them, and `prompt=login` asks
+   Cognito's sign-in page to have the user sign in even over an existing session
+   (the pool uses managed login, which honours it; for Google or GitHub sign-in
+   the provider decides whether it asks again). A request that names the public
+   client id itself is refused here in place, since only this server sends it,
+   and so is one whose RFC 8707 `resource` names another server (`400
+   invalid_target`): an app asking for a token for some other server was sent
+   here by that server, which would then be handed a cogDepot token. The
+   redirect to Cognito also sets a cookie, `__Host-cogdepot-oauth-relay`
+   (HttpOnly, Secure, SameSite=Lax, ten minutes), holding an HMAC of the state,
+   which binds the sign-in to this browser. It has one name, so a browser can
+   finish one such sign-in at a time: starting a second within ten minutes makes
+   the first one's return a `400`, and it is simply started again.
+2. `/oauth/callback` first checks that the browser carries the cookie for this
+   state, so a state someone obtained here cannot be completed by sending another
+   person's browser through Cognito with it (or straight to Cognito, past
+   `prompt=login`). Then the signature (constant time), that the state is no
+   older than ten minutes, that its nonce has not been used in this container,
+   and that the redirect it carries is still on the app's pinned list. Then it
+   sends the browser to the app's redirect with Cognito's `code` (or its `error`
+   and `error_description`), the app's own `state`, and `iss` equal to the
+   advertised issuer, on success and on error alike. Anything that does not check
+   out is a plain-text `400` that redirects nowhere.
+3. `/oauth/token` swaps the client id for the public client and rewrites
+   `redirect_uri` to the callback Cognito issued the code to, refreshes included.
+   ChatGPT's request must carry a JWT client assertion, checked on every grant:
+   RS256 or ES256, signed by a key from ChatGPT's pinned JWKS, `iss` and `sub`
+   equal to its client id, `aud` naming this server's token endpoint exactly and
+   nothing else, `exp` no more than five minutes ahead and not past (with 30
+   seconds' leeway for clock skew), and a `jti` this container has not seen. A
+   failure is `401 invalid_client` and nothing reaches Cognito. The assertion
+   itself is not forwarded, and a `resource` on another server is refused here
+   too.
+
+The authorization-server metadata then advertises
+`client_id_metadata_document_supported`, `authorization_response_iss_parameter_supported`,
+`none` and `private_key_jwt` with the two signing algorithms. Because each app
+receives `iss`, an app that checks it against the server it started with (as
+ChatGPT documents it does) cannot be steered by a different server into
+redeeming a cogDepot code at its own token endpoint (an authorization-server
+mix-up). A client id that is not allowlisted
+still gets Cognito's own redirect, with no `iss`.
+
+Nothing is stored: the state carries what the callback needs, and the only
+memory is the per-container record of used nonces and `jti`s, so a replay that
+lands on another container within the window is not caught there (Cognito's
+code is single-use either way). The one address the server fetches for this is
+ChatGPT's pinned JWKS: no redirect followed, a three-second timeout, at most 64
+KiB, cached for ten minutes. A sign-in started just before relay mode turns on or
+off (a deploy, or the key's first read) can fail once and needs a retry.
+
+**Outside relay mode the allowlist is off**, a public client id alone included:
+no client id is mapped, nothing is advertised, and an allowlisted app's request
+goes to Cognito untouched and is refused there, as before the allowlist existed.
+If "Use Claude's published identity" is refused, that is why; **"Use your own
+OAuth client"**, with a client id and secret registered with cogDepot, works
+either way. "Register automatically" still has nothing to sign in with, because
+the metadata advertises no `registration_endpoint`.
 
 **Cursor is not supported yet.** Its `mcp.json` may carry a static OAuth client
 id, but Cursor finishes sign-in on its own callback address, and the public app
-client accepts only Claude's two callback addresses and this server's own, so
+client accepts only this server's own callback, so
 the flow cannot complete for Cursor whatever Cursor's settings allow. Cursor's
 documentation page on this now redirects off its site, so whether it accepts a
 client id without a secret is not established either.
@@ -463,8 +551,9 @@ COGDEPOT_API_BASE_URL=https://staging.api.cogdepot.com npm run serve:remote
 the deployment and the local runner drive the same web-standard `fetch` handler
 `createRemoteHandler` returns. The stack holds the HTTP API to 25 rps (burst 50)
 and the function to 50 reserved concurrent executions, so a flood here cannot
-spend the cogDepot API's 50 rps or its share of the Lambda pool; the four OAuth
-sign-in routes have their own 10 rps buckets.
+spend the cogDepot API's 50 rps or its share of the Lambda pool; the five OAuth
+sign-in routes (the two metadata documents, authorize, token and the relay's
+callback) have their own 10 rps buckets.
 
 ### Deploying the remote server
 
@@ -512,7 +601,8 @@ must exist, the function's permissions boundary must allow what it grants, and t
 staging deploy role must be allowed to attach it (its `iam:PolicyARN` condition
 admits only named policies) before the first release that carries this template.
 Otherwise the role update is denied and the staging deploy rolls back.
-Production attaches nothing and its role is unchanged.
+Production attaches no stage-key policy; its role changes only once
+`OAuthStateKey` is enabled (below).
 
 **The public client id comes from SSM when the deploy role can read it.** The id
 of the public app client allowlisted apps are mapped to lives in the SSM
@@ -526,6 +616,20 @@ allowed to make, with a warning in the job log that names the parameter but not
 the error, which would carry the account id: the deploy role in `iam_mcp.tf`
 needs `ssm:GetParameter` on that one parameter before the read can succeed. Until
 then, set it with `OAuthPublicClientId=<id>` in the manual deploy below.
+
+**The relay's state key is a switch, `OAuthStateKey`, off by default.** Set to
+`enabled`, the template attaches the customer-managed policy
+`cogdepot-mcp-<stage>-oauth-state-key-read` to the function's role and names
+`/cogdepot/<stage>/mcp_oauth_state_key` in `COGDEPOT_OAUTH_STATE_KEY_PARAM`.
+Before it is enabled, the cogDepot repository's Terraform must create that policy
+(`ssm:GetParameter` on the parameter and `kms:Decrypt` through SSM on the key it
+is encrypted under), allow the same in the function's permissions boundary, and
+let the deploy role attach it; the operator must also write the 64-character key
+into the parameter, which Terraform creates holding a placeholder. Enabled too
+early, the role update is denied and the deploy rolls back. The deploy workflow
+never sets it, so it is turned on with `OAuthStateKey=enabled` in the manual
+deploy below; like the other parameters, the value then carries over from deploy
+to deploy.
 
 **To deploy by hand** - a first-time stack, or a release whose deploy job failed
 - the same three steps run locally. Check what is live first:
@@ -560,7 +664,7 @@ aws cloudformation describe-stacks --stack-name cogdepot-mcp-production --query 
 ```
 
 ```bash
-aws cloudformation deploy --template-file infra/sam/.packaged-production.yaml --stack-name cogdepot-mcp-production --capabilities CAPABILITY_IAM --parameter-overrides Stage=production DomainName=mcp.cogdepot.com ApiBaseUrl=https://api.cogdepot.com CertificateArn=<from the table above> OAuthIssuer=<from the table above> OAuthClientId=<from the table above> OAuthResource=https://mcp.cogdepot.com "OAuthScopes=<from the table above>" OAuthPublicClientId=<from the table above, or the SSM parameter>
+aws cloudformation deploy --template-file infra/sam/.packaged-production.yaml --stack-name cogdepot-mcp-production --capabilities CAPABILITY_IAM --parameter-overrides Stage=production DomainName=mcp.cogdepot.com ApiBaseUrl=https://api.cogdepot.com CertificateArn=<from the table above> OAuthIssuer=<from the table above> OAuthClientId=<from the table above> OAuthResource=https://mcp.cogdepot.com "OAuthScopes=<from the table above>" OAuthPublicClientId=<from the table above, or the SSM parameter> OAuthStateKey=<from the table above, or disabled if it has no row>
 ```
 
 Staging is the same three commands with `staging` for `production`,

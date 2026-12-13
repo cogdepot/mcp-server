@@ -173,6 +173,46 @@ export const OAUTH_REDIRECT_URI_REFUSED =
   "redirect_uri must appear exactly once and be one this client's published metadata document lists.";
 
 /**
+ * The relay's own callback (relay mode): Cognito returns an allowlisted app's
+ * sign-in here, and the relay sends it on to the app with `iss` added. Registered
+ * as a callback on the public Cognito app client, so it must not move.
+ */
+export const OAUTH_CALLBACK_PATH = "/oauth/callback";
+
+/**
+ * An allowlisted app's request naming a `resource` (RFC 8707) on another origin:
+ * a token for some other server, which this one does not issue.
+ */
+export const OAUTH_RESOURCE_REFUSED = "resource must name this server.";
+
+/** An allowlisted app's authorize request that is not one code flow with S256 PKCE. */
+export const OAUTH_AUTHORIZE_SHAPE_REFUSED =
+  "Send response_type=code, one code_challenge with code_challenge_method=S256, and at most one scope.";
+
+/** An allowlisted app's `state` the relay cannot carry: repeated, or too long. */
+export const OAUTH_APP_STATE_REFUSED = "state may appear at most once and be at most 1024 characters.";
+
+/**
+ * An authorize request that names the public app client itself (relay mode).
+ * Only the relay sends that client id, and straight to Cognito, so no app has a
+ * reason to send it here.
+ */
+export const OAUTH_PUBLIC_CLIENT_REFUSED = "This client id is used only by this server's own sign-in relay.";
+
+/** A token request that names an allowlisted app's `client_id` more than once. */
+export const OAUTH_CLIENT_ID_REPEATED = "client_id may appear only once.";
+
+/** A client assertion that did not check out. The reason goes to the log only. */
+export const OAUTH_CLIENT_ASSERTION_REFUSED = "The client assertion was missing or did not verify.";
+
+/**
+ * The callback's answer when the state it was handed does not check out. Plain
+ * text, shown in the browser; it never redirects.
+ */
+export const OAUTH_CALLBACK_REFUSED =
+  "This sign-in link is not valid or has expired. Start the sign-in again from the app.";
+
+/**
  * The keyless listing preview, used only when the discovery document does not
  * state one.
  *

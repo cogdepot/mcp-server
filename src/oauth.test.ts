@@ -248,14 +248,49 @@ describe("the published-identity allowlist", () => {
     token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
   };
 
-  it("pins Claude's published document as read on 2026-12-13, and nothing else", () => {
+  it("pins the two published documents as read on 2026-12-13, and nothing else", () => {
     expect(ALLOWLISTED_CLIENTS).toEqual([
       {
         clientId: CLAUDE,
         redirectUris: ["https://claude.ai/api/mcp/auth_callback"],
         tokenEndpointAuthMethod: "none",
       },
+      {
+        clientId: "https://chatgpt.com/oauth/client.json",
+        redirectUris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+        tokenEndpointAuthMethod: "private_key_jwt",
+        jwksUri: "https://chatgpt.com/oauth/jwks.json",
+      },
     ]);
+  });
+
+  it("finds each app by its exact client id", () => {
+    expect(allowlistedClient("https://chatgpt.com/oauth/client.json")?.tokenEndpointAuthMethod).toBe(
+      "private_key_jwt",
+    );
+    expect(allowlistedClient(CLAUDE)?.tokenEndpointAuthMethod).toBe("none");
+  });
+
+  it("advertises the iss parameter, private_key_jwt and its algorithms only in relay mode", () => {
+    const relayDoc = authorizationServerMetadata(WITH_PUBLIC, upstream, true);
+    expect(relayDoc["authorization_response_iss_parameter_supported"]).toBe(true);
+    expect(relayDoc["token_endpoint_auth_methods_supported"]).toEqual([
+      "client_secret_basic",
+      "client_secret_post",
+      "none",
+      "private_key_jwt",
+    ]);
+    expect(relayDoc["token_endpoint_auth_signing_alg_values_supported"]).toEqual(["RS256", "ES256"]);
+
+    expect(relayDoc["client_id_metadata_document_supported"]).toBe(true);
+    // A public client id without a state key turns nothing on: the allowlist is off.
+    expect(authorizationServerMetadata(WITH_PUBLIC, upstream)).toStrictEqual(
+      authorizationServerMetadata(CONFIG, upstream),
+    );
+    // Relay mode needs a public client id; without one the document is the old one.
+    expect(authorizationServerMetadata(CONFIG, upstream, true)).toStrictEqual(
+      authorizationServerMetadata(CONFIG, upstream),
+    );
   });
 
   it("matches a client id as an exact string only", () => {
@@ -301,13 +336,14 @@ describe("the published-identity allowlist", () => {
       });
     });
 
-    it("advertises both signals Claude checks when a public client id is configured", () => {
-      const doc = authorizationServerMetadata(WITH_PUBLIC, upstream);
+    it("advertises both signals Claude checks in relay mode", () => {
+      const doc = authorizationServerMetadata(WITH_PUBLIC, upstream, true);
       expect(doc["client_id_metadata_document_supported"]).toBe(true);
       expect(doc["token_endpoint_auth_methods_supported"]).toEqual([
         "client_secret_basic",
         "client_secret_post",
         "none",
+        "private_key_jwt",
       ]);
       // Upstream's own list is not mutated.
       expect(upstream.token_endpoint_auth_methods_supported).toEqual(["client_secret_basic", "client_secret_post"]);
@@ -316,14 +352,15 @@ describe("the published-identity allowlist", () => {
     it("keeps RFC 8414's default method when upstream states none, and never lists none twice", () => {
       const { token_endpoint_auth_methods_supported: _omitted, ...withoutMethods } = upstream;
       expect(
-        authorizationServerMetadata(WITH_PUBLIC, withoutMethods)["token_endpoint_auth_methods_supported"],
-      ).toEqual(["client_secret_basic", "none"]);
+        authorizationServerMetadata(WITH_PUBLIC, withoutMethods, true)["token_endpoint_auth_methods_supported"],
+      ).toEqual(["client_secret_basic", "none", "private_key_jwt"]);
       expect(
-        authorizationServerMetadata(WITH_PUBLIC, {
-          ...upstream,
-          token_endpoint_auth_methods_supported: ["none", 7, "client_secret_basic"],
-        })["token_endpoint_auth_methods_supported"],
-      ).toEqual(["none", "client_secret_basic"]);
+        authorizationServerMetadata(
+          WITH_PUBLIC,
+          { ...upstream, token_endpoint_auth_methods_supported: ["none", 7, "client_secret_basic"] },
+          true,
+        )["token_endpoint_auth_methods_supported"],
+      ).toEqual(["none", "client_secret_basic", "private_key_jwt"]);
     });
   });
 

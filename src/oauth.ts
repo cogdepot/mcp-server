@@ -49,9 +49,11 @@ export interface OAuthConfig {
   /**
    * The public (no secret, PKCE) app-client id that an allowlisted app's
    * published client id is mapped to on the authorize and token legs. Absent
-   * means the allowlist is off: no metadata flag is advertised, an allowlisted
-   * URL is forwarded as any other client id, and the verifier accepts only
-   * `clientId`.
+   * means the allowlist is off; so does a state key's absence (see
+   * ALLOWLISTED_CLIENTS): no metadata flag is advertised and an allowlisted
+   * URL is forwarded as any other client id. The verifier depends on this id
+   * alone, not on the state key: set, it accepts tokens issued to either
+   * client; absent, only `clientId`.
    */
   readonly publicClientId?: string;
 }
@@ -61,17 +63,32 @@ export interface OAuthConfig {
  * a client id registered with Cognito. Its fields are pinned here from the
  * document, never fetched: no URL a caller names is ever requested.
  */
-export interface AllowlistedClient {
-  /** The metadata document's URL, which is also the client id the app sends. */
-  readonly clientId: string;
-  /** The document's `redirect_uris`; any other redirect is refused. */
-  readonly redirectUris: readonly string[];
-  /** The document's `token_endpoint_auth_method`. */
-  readonly tokenEndpointAuthMethod: "none";
-}
+export type AllowlistedClient =
+  | {
+      /** The metadata document's URL, which is also the client id the app sends. */
+      readonly clientId: string;
+      /** The document's `redirect_uris`; any other redirect is refused. */
+      readonly redirectUris: readonly string[];
+      /** The document's `token_endpoint_auth_method`: no client authentication. */
+      readonly tokenEndpointAuthMethod: "none";
+    }
+  | {
+      readonly clientId: string;
+      readonly redirectUris: readonly string[];
+      /** A JWT client assertion signed with a key from `jwksUri`. */
+      readonly tokenEndpointAuthMethod: "private_key_jwt";
+      /**
+       * The document's own `jwks_uri`, pinned. The one address the relay fetches
+       * for this app, with no redirects followed.
+       */
+      readonly jwksUri: string;
+    };
+
+/** The signing algorithms a client assertion may use. */
+export const CLIENT_ASSERTION_ALGORITHMS: readonly string[] = ["RS256", "ES256"];
 
 /**
- * The apps allowed to sign in by their published identity. One entry today.
+ * The apps allowed to sign in by their published identity.
  *
  * Claude: https://claude.ai/oauth/mcp-oauth-client-metadata, read 2026-12-13.
  * It answered `client_id` equal to that URL, `redirect_uris`
@@ -79,8 +96,26 @@ export interface AllowlistedClient {
  * "none", and the authorization_code and refresh_token grants. Claude takes
  * this path only when the authorization-server metadata advertises
  * `client_id_metadata_document_supported` and "none" among the token endpoint
- * auth methods (see authorizationServerMetadata). If the document changes, this
- * entry is updated by hand after reading it again.
+ * auth methods (see authorizationServerMetadata).
+ *
+ * ChatGPT: https://chatgpt.com/oauth/client.json, read 2026-12-13. It answered
+ * `client_id` equal to that URL, `redirect_uris`
+ * ["https://chatgpt.com/connector_platform_oauth_redirect"],
+ * `token_endpoint_auth_method` "private_key_jwt" signed RS256, and `jwks_uri`
+ * "https://chatgpt.com/oauth/jwks.json". ChatGPT uses this stable identity only
+ * when the server also advertises `authorization_response_iss_parameter_supported`
+ * and returns `iss` in every authorization response.
+ *
+ * The allowlist is on only in relay mode (a public client id and a state key):
+ * every allowlisted sign-in then returns through the relay's own callback, which
+ * adds `iss`, and the public Cognito client accepts no other callback. So
+ * Cognito never sends a public-client code straight to an app, and an app that
+ * checks `iss` against the server it started with (ChatGPT documents that it
+ * does; Claude's documentation does not say) cannot be steered into redeeming
+ * one at another server's token endpoint (an authorization-server mix-up).
+ * Without relay mode no client id is mapped at all.
+ *
+ * If a document changes, its entry is updated by hand after reading it again.
  */
 export const ALLOWLISTED_CLIENTS: readonly AllowlistedClient[] = [
   {
@@ -88,15 +123,20 @@ export const ALLOWLISTED_CLIENTS: readonly AllowlistedClient[] = [
     redirectUris: ["https://claude.ai/api/mcp/auth_callback"],
     tokenEndpointAuthMethod: "none",
   },
+  {
+    clientId: "https://chatgpt.com/oauth/client.json",
+    redirectUris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+    tokenEndpointAuthMethod: "private_key_jwt",
+    jwksUri: "https://chatgpt.com/oauth/jwks.json",
+  },
 ];
 
 /**
  * The allowlisted app a client id names, compared as an exact string, or
- * undefined when it names none of them. Only consulted when the deployment
- * configures a public client id.
+ * undefined when it names none of them. Only consulted in relay mode.
  */
 export function allowlistedClient(clientId: string | null | undefined): AllowlistedClient | undefined {
-  return ALLOWLISTED_CLIENTS.find((client) => client.clientId === clientId);
+  return ALLOWLISTED_CLIENTS.find((entry) => entry.clientId === clientId);
 }
 
 /** Thrown when OAuth config is partially or invalidly set - a misconfiguration worth stopping for. */
@@ -220,10 +260,15 @@ export function protectedResourceMetadata(config: OAuthConfig): Record<string, u
  *  - `grant_types_supported` is stated explicitly rather than left to the client's
  *    default, and `scopes_supported` is set to the resource server's trading scopes
  *    rather than Cognito's default openid/email/phone/profile;
- *  - only where a public client id is configured: `client_id_metadata_document_supported`
- *    is true and "none" joins `token_endpoint_auth_methods_supported`, the two
- *    signals an app needs before it signs in by its published identity (see
- *    ALLOWLISTED_CLIENTS). Without one the document is exactly what it was.
+ *  - only in relay mode (`relay`, which takes a public client id too), where the
+ *    published-identity allowlist is on: `client_id_metadata_document_supported`
+ *    is true; "none" and `private_key_jwt` join
+ *    `token_endpoint_auth_methods_supported`, with the algorithms a client
+ *    assertion may use; and `authorization_response_iss_parameter_supported` is
+ *    true, since the relay returns `iss` in every allowlisted app's authorization
+ *    response (a client id that is not allowlisted still gets Cognito's own
+ *    redirect, with no `iss`). Outside relay mode the document is exactly what
+ *    it was before the allowlist existed.
  *
  * jwks_uri and the signing-algorithm fields pass through as Cognito's, because the
  * tokens are still Cognito's and carry Cognito's `iss` - which is what the verifier
@@ -233,6 +278,7 @@ export function protectedResourceMetadata(config: OAuthConfig): Record<string, u
 export function authorizationServerMetadata(
   config: OAuthConfig,
   upstream: Record<string, unknown>,
+  relay = false,
 ): Record<string, unknown> {
   const base = config.resource.replace(/\/+$/, "");
   return {
@@ -243,26 +289,29 @@ export function authorizationServerMetadata(
     scopes_supported: [...config.scopes],
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
-    ...(config.publicClientId
+    ...(config.publicClientId && relay
       ? {
           client_id_metadata_document_supported: true,
-          token_endpoint_auth_methods_supported: withNoneAuthMethod(
+          token_endpoint_auth_methods_supported: withAuthMethods(
             upstream["token_endpoint_auth_methods_supported"],
+            ["none", "private_key_jwt"],
           ),
+          token_endpoint_auth_signing_alg_values_supported: [...CLIENT_ASSERTION_ALGORITHMS],
+          authorization_response_iss_parameter_supported: true,
         }
       : {}),
   };
 }
 
 /**
- * The upstream token-endpoint auth methods with "none" added once. A missing
- * list means RFC 8414's default, client_secret_basic, which is kept.
+ * The upstream token-endpoint auth methods with `added` appended, each once. A
+ * missing list means RFC 8414's default, client_secret_basic, which is kept.
  */
-function withNoneAuthMethod(upstreamMethods: unknown): string[] {
+function withAuthMethods(upstreamMethods: unknown, added: readonly string[]): string[] {
   const methods = Array.isArray(upstreamMethods)
     ? upstreamMethods.filter((method): method is string => typeof method === "string")
     : ["client_secret_basic"];
-  return methods.includes("none") ? methods : [...methods, "none"];
+  return [...methods, ...added.filter((method) => !methods.includes(method))];
 }
 
 /**

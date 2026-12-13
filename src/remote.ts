@@ -37,10 +37,29 @@ import {
   type McpServer,
 } from "@modelcontextprotocol/server";
 
+import type { JWTVerifyGetKey } from "jose";
+
 import type { Credential } from "./client.js";
 import { resolveApiBaseUrl, setApiBaseUrl } from "./config.js";
 import { buildServer } from "./core.js";
 import { setStageKey } from "./stage-key.js";
+import {
+  APP_STATE_MAX_LENGTH,
+  CLEAR_BROWSER_BINDING_COOKIE,
+  ClientAssertionError,
+  JWT_BEARER_ASSERTION_TYPE,
+  NonceCache,
+  assertionIssuer,
+  browserBindingCookie,
+  browserBindingMatches,
+  createClientAssertionVerifier,
+  oauthStateKey,
+  pinnedJwks,
+  setOAuthStateKey,
+  signRelayState,
+  verifyRelayState,
+  type AssertingClient,
+} from "./oauth-relay.js";
 import {
   allowlistedClient,
   authorizationServerMetadata,
@@ -53,9 +72,17 @@ import {
 } from "./oauth.js";
 import {
   OAUTH_AUTHORIZATION_SERVER_PATH,
+  OAUTH_APP_STATE_REFUSED,
   OAUTH_AUTHORIZE_PATH,
+  OAUTH_AUTHORIZE_SHAPE_REFUSED,
+  OAUTH_CALLBACK_PATH,
+  OAUTH_CALLBACK_REFUSED,
+  OAUTH_CLIENT_ASSERTION_REFUSED,
+  OAUTH_CLIENT_ID_REPEATED,
   OAUTH_PROTECTED_RESOURCE_PATH,
+  OAUTH_PUBLIC_CLIENT_REFUSED,
   OAUTH_REDIRECT_URI_REFUSED,
+  OAUTH_RESOURCE_REFUSED,
   OAUTH_TOKEN_PATH,
   REMOTE_API_KEY_HEADER,
   REMOTE_BATCH_REFUSED,
@@ -162,6 +189,9 @@ export function createRemoteHandler(): McpHttpHandler {
   // A local remote server takes the stage key as a value, like stdio. The hosted
   // one reads it from SSM instead (lambda.ts), which replaces this.
   setStageKey(process.env["COGDEPOT_STAGE_KEY"]);
+  // The OAuth relay's state key, as a value, for a local remote server. The
+  // hosted one reads it from SSM instead (lambda.ts), which replaces this.
+  setOAuthStateKey(process.env["COGDEPOT_OAUTH_STATE_KEY"]);
 
   const oauth = resolveOAuthConfig({
     issuer: process.env["COGDEPOT_OAUTH_ISSUER"],
@@ -343,6 +373,18 @@ export function serveRobotsTxt(inner: McpHttpHandler): McpHttpHandler {
   };
 }
 
+/**
+ * What relay mode needs beyond the config, each injectable so the gate is
+ * testable offline. The defaults are the process's state key (set from the
+ * environment or SSM), the allowlisted apps' pinned JWKS fetched live, and the
+ * clock.
+ */
+export interface RelayOptions {
+  readonly stateKey?: () => string | undefined;
+  readonly assertionKeys?: (client: AssertingClient) => JWTVerifyGetKey;
+  readonly nowSeconds?: () => number;
+}
+
 /** The minimal verifier the gate needs; *createCognitoVerifier* satisfies it. */
 interface AccessTokenVerifier {
   verifyAccessToken(token: string): Promise<AuthInfo>;
@@ -364,6 +406,10 @@ interface AccessTokenVerifier {
  *    to the inner handler as authInfo, a bad one is refused 401 with a
  *    `WWW-Authenticate` challenge rather than falling through as if keyless.
  *
+ * Before any of that, the sign-in legs it proxies answer without a bearer, even
+ * where sign-in is required: the authorization-server metadata, authorize, the
+ * relay's own callback (relay mode) and token.
+ *
  * Exported so the gate is testable with a stub verifier and a fake inner handler,
  * offline - createRemoteHandler supplies the real Cognito verifier.
  */
@@ -371,7 +417,28 @@ export function gateWithOAuth(
   inner: McpHttpHandler,
   config: OAuthConfig,
   verifier: AccessTokenVerifier,
+  relayOptions: RelayOptions = {},
 ): McpHttpHandler {
+  // Relay mode: a public client id AND a usable state key. Read per request,
+  // because the hosted server loads the key after this gate is built.
+  const nowSeconds = relayOptions.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
+  const readStateKey = relayOptions.stateKey ?? oauthStateKey;
+  const relayKey = (): string | undefined => (config.publicClientId ? readStateKey() : undefined);
+  // Both built from the configured resource, never from a request's Host: the
+  // callback must equal the one registered in Cognito byte for byte, and the
+  // token endpoint is the audience a client assertion must name.
+  const base = config.resource.replace(/\/+$/, "");
+  const relay: RelayContext = {
+    config,
+    callbackUrl: `${base}${OAUTH_CALLBACK_PATH}`,
+    usedStateNonces: new NonceCache(),
+    verifyAssertion: createClientAssertionVerifier({
+      tokenEndpoint: `${base}${OAUTH_TOKEN_PATH}`,
+      keysFor: relayOptions.assertionKeys ?? pinnedJwks(),
+      nowSeconds,
+    }),
+  };
+
   // Cognito's raw OpenID discovery, fetched once per container. Both the served
   // authorization-server metadata and the authorize/token proxy targets derive
   // from it. Held in the closure, not at module scope, so each handler - and each
@@ -427,7 +494,7 @@ export function gateWithOAuth(
       if (request.method === "GET" && url.pathname === OAUTH_AUTHORIZATION_SERVER_PATH) {
         const upstream = await upstreamDiscovery();
         if (!upstream) return upstreamUnreachable();
-        return jsonResponse(authorizationServerMetadata(config, upstream), 200);
+        return jsonResponse(authorizationServerMetadata(config, upstream, relayKey() !== undefined), 200);
       }
 
       // Authorize: 302 the browser on to Cognito's hosted UI, forwarding the query
@@ -437,23 +504,39 @@ export function gateWithOAuth(
       // `resource` as one of its own resource-server identifiers and rejects our
       // URL with "custom scopes requested for resource-binding must be assigned to
       // the resource being requested". Dropping it lets the scopes bind by their
-      // `cogdepot/` prefix as Cognito expects. The audience binding `resource`
-      // would carry is enforced instead by the verifier's client_id pin and by
-      // cogDepot's own scope check. Where a public client id is configured, an
-      // allowlisted app's published client id is swapped for it (see
-      // relayedAuthorizeQuery); every other client id goes through as sent.
+      // `cogdepot/` prefix as Cognito expects. For a client registered in the
+      // pool, the audience binding `resource` would carry is enforced instead by
+      // the verifier's client_id pin and by cogDepot's own scope check. In relay
+      // mode (a public client id and a state key) that pin cannot do it: an
+      // allowlisted app signs in to every server with the same client id. So an
+      // allowlisted app's `resource` must name this server (else 400
+      // `invalid_target`), its query is rebuilt for the public client, and the
+      // browser is given the binding cookie the callback requires; a query naming
+      // the public client itself is refused (see relayedAuthorizeQuery). Every
+      // other client id goes through as sent.
       if (request.method === "GET" && url.pathname === OAUTH_AUTHORIZE_PATH) {
         // An allowlisted app's client id is checked and mapped before anything is
         // fetched, so a refused redirect costs no upstream call.
-        const forwarded = relayedAuthorizeQuery(withoutResourceParam(url.search), config);
+        const forwarded = relayedAuthorizeQuery(url.search, relay, relayKey(), nowSeconds());
         if (forwarded instanceof Response) return forwarded;
         const upstream = await upstreamDiscovery();
         const authorizeEndpoint = upstream && upstreamEndpoint(upstream, "authorization_endpoint");
         if (!authorizeEndpoint) return upstreamUnreachable();
-        return new Response(null, {
-          status: 302,
-          headers: { location: forwarded ? `${authorizeEndpoint}?${forwarded}` : authorizeEndpoint },
+        const headers = new Headers({
+          location: forwarded.query ? `${authorizeEndpoint}?${forwarded.query}` : authorizeEndpoint,
         });
+        if (forwarded.setCookie) {
+          headers.append("set-cookie", forwarded.setCookie);
+          // A redirect carrying a fresh signed state and its cookie is never cached.
+          headers.set("cache-control", "no-store");
+        }
+        return new Response(null, { status: 302, headers });
+      }
+
+      // The relay's own callback, relay mode only: Cognito returns here for an
+      // allowlisted app, and the app is sent on with `iss` added. See relayCallback.
+      if (request.method === "GET" && url.pathname === OAUTH_CALLBACK_PATH) {
+        return relayCallback(url, request.headers.get("cookie"), relay, relayKey(), nowSeconds());
       }
 
       // Token: forward the code exchange (and refreshes) to Cognito's token
@@ -462,13 +545,16 @@ export function gateWithOAuth(
       // client_secret_basic, the form body for client_secret_post - and the tokens
       // Cognito mints are returned unchanged. The `resource` indicator is stripped
       // from the body for the same reason it is stripped at authorize: Cognito
-      // rejects it, and the binding it stands for is enforced elsewhere. An
-      // allowlisted app's client id is mapped here too (see relayedTokenForm).
+      // rejects it. In relay mode an allowlisted app's `resource` must first name
+      // this server, as at authorize, its client id is mapped here too, and a
+      // private_key_jwt app's client assertion is checked here and not forwarded
+      // (see relayedTokenForm).
       if (request.method === "POST" && url.pathname === OAUTH_TOKEN_PATH) {
         const upstream = await upstreamDiscovery();
         const tokenEndpoint = upstream && upstreamEndpoint(upstream, "token_endpoint");
         if (!tokenEndpoint) return upstreamUnreachable();
-        return proxyToken(tokenEndpoint, request, config);
+        const key = relayKey();
+        return proxyToken(tokenEndpoint, request, (form) => relayedTokenForm(form, relay, key));
       }
 
       const token = bearerFromAuthorization(request);
@@ -615,7 +701,7 @@ function jsonResponse(body: unknown, status: number): Response {
 async function proxyToken(
   tokenEndpoint: string,
   request: Request,
-  config: OAuthConfig,
+  mapForm: (form: string) => Promise<{ body: string; mapped: boolean } | Response>,
 ): Promise<Response> {
   const contentType = request.headers.get("content-type") ?? "application/x-www-form-urlencoded";
   // Our own User-Agent, deliberately: the inbound client's headers are not
@@ -632,7 +718,7 @@ async function proxyToken(
   const rawBody = await request.text();
   const isForm = contentType.includes("application/x-www-form-urlencoded");
   const relayed = isForm
-    ? relayedTokenForm(withoutResourceParam(rawBody), config)
+    ? await mapForm(rawBody)
     : { body: rawBody, mapped: false };
   if (relayed instanceof Response) return relayed;
   const requestBody = relayed.body;
@@ -673,60 +759,299 @@ function tokenFieldNames(body: string, contentType: string): string {
   return names.length > 0 ? names.join(",") : "(none)";
 }
 
+/** What the relay legs share, built once per gate. */
+interface RelayContext {
+  readonly config: OAuthConfig;
+  /** This server's own callback, as registered in Cognito. */
+  readonly callbackUrl: string;
+  /** State nonces this container has accepted (per container; see oauth-relay.ts). */
+  readonly usedStateNonces: NonceCache;
+  readonly verifyAssertion: (assertion: string, client: AssertingClient) => Promise<void>;
+}
+
 /**
  * The authorize query to forward, with an allowlisted app's client id swapped
  * for the public client id, or the refusal to answer instead.
  *
- * Applies only where a public client id is configured and `client_id` names an
- * allowlisted app exactly; anything else returns the query unchanged, byte for
- * byte. The app's `redirect_uri` must appear once and be one its pinned document
- * lists. Otherwise the answer is a 400 `invalid_request` in place: RFC 6749
- * 4.1.2.1 forbids redirecting to a redirect URI that did not check out. PKCE,
- * state, scope and the rest go through untouched.
+ * Applies only in relay mode (a public client id and a state key) and when
+ * `client_id` names an allowlisted app exactly; anything else returns the query
+ * unchanged, byte for byte, except a query naming the public client id itself,
+ * which is refused 400 `invalid_request` in place. The app's `redirect_uri`
+ * must appear once and be one its pinned document lists. Otherwise the answer
+ * is a 400 `invalid_request` in
+ * place: RFC 6749 4.1.2.1 forbids redirecting to a redirect URI that did not
+ * check out. The request must be a code flow with one S256 PKCE challenge and
+ * at most one scope, or it is a 400 `invalid_request` too. Every RFC 8707
+ * `resource` it names must be on this server's origin, or it is a 400
+ * `invalid_target` in place (see resourcesNameThisServer).
+ *
+ * Cognito is sent this server's callback as `redirect_uri`, and a signed state
+ * carrying the app's own redirect and state (see signRelayState), so the
+ * callback can return the app's answer with `iss`. And `prompt=login`, replacing
+ * any `prompt` the app sent, so Cognito's managed login asks the user to sign in
+ * even over an existing session. Only the scope and PKCE challenge come from the
+ * app's query; every other parameter it sent is dropped. All of this governs the
+ * query built here; relayCallback checks the signed state it gets back, not which
+ * request reached Cognito. With the query comes the cookie that binds the state
+ * to the browser it is sent through (see browserBindingCookie), which
+ * relayCallback requires before it reads the state.
  */
-function relayedAuthorizeQuery(query: string, config: OAuthConfig): string | Response {
-  if (!config.publicClientId) return query;
-  const params = new URLSearchParams(query);
+function relayedAuthorizeQuery(
+  rawQuery: string,
+  relay: RelayContext,
+  stateKey: string | undefined,
+  nowSeconds: number,
+): { query: string; setCookie?: string } | Response {
+  const unchanged = { query: withoutResourceParam(rawQuery) };
+  const { publicClientId } = relay.config;
+  if (!publicClientId || stateKey === undefined) return unchanged;
+  const params = new URLSearchParams(rawQuery);
+  // The public client itself, named by a caller: only the relay sends it, and
+  // straight to Cognito, so passing it through would only hand Cognito a query
+  // without the fixed list below. Refused in place, like the other refusals.
+  if (params.getAll("client_id").includes(publicClientId)) {
+    return jsonResponse({ error: "invalid_request", error_description: OAUTH_PUBLIC_CLIENT_REFUSED }, 400);
+  }
   const client = allowlistedClient(params.get("client_id"));
-  if (!client) return query;
-  if (!hasPinnedRedirect(params, client)) {
+  if (!client) return unchanged;
+  if (!resourcesNameThisServer(params, relay.config)) {
+    return jsonResponse({ error: "invalid_target", error_description: OAUTH_RESOURCE_REFUSED }, 400);
+  }
+  const redirectUri = pinnedRedirect(params, client);
+  if (redirectUri === undefined) {
     return jsonResponse({ error: "invalid_request", error_description: OAUTH_REDIRECT_URI_REFUSED }, 400);
   }
-  params.set("client_id", config.publicClientId);
-  return params.toString();
+
+  const appStates = params.getAll("state");
+  const appState = appStates[0];
+  if (appStates.length > 1 || (appState !== undefined && appState.length > APP_STATE_MAX_LENGTH)) {
+    return jsonResponse({ error: "invalid_request", error_description: OAUTH_APP_STATE_REFUSED }, 400);
+  }
+  // The rest of what Cognito is sent: one each, a code flow, PKCE with S256 (the
+  // public client has no secret, so the verifier is the only proof of the code).
+  const single = (name: string): string | undefined => {
+    const values = params.getAll(name);
+    return values.length === 1 ? values[0] : undefined;
+  };
+  const scopes = params.getAll("scope");
+  const codeChallenge = single("code_challenge");
+  if (
+    single("response_type") !== "code" ||
+    scopes.length > 1 ||
+    codeChallenge === undefined ||
+    single("code_challenge_method") !== "S256"
+  ) {
+    return jsonResponse({ error: "invalid_request", error_description: OAUTH_AUTHORIZE_SHAPE_REFUSED }, 400);
+  }
+
+  // Built from a fixed list, not from the app's query: a parameter such as
+  // identity_provider or idp_identifier would send the browser straight to an
+  // identity provider and skip Cognito's own page, which prompt=login keeps.
+  const signedState = signRelayState(
+    { clientId: client.clientId, redirectUri, ...(appState !== undefined ? { appState } : {}) },
+    stateKey,
+    nowSeconds,
+  );
+  const forwarded = new URLSearchParams({
+    response_type: "code",
+    client_id: publicClientId,
+    redirect_uri: relay.callbackUrl,
+    ...(scopes[0] !== undefined ? { scope: scopes[0] } : {}),
+    state: signedState,
+    code_challenge: codeChallenge,
+    code_challenge_method: "S256",
+    prompt: "login",
+  });
+  // The state is bound to this browser: the callback answers only a browser
+  // carrying this cookie, so a state obtained here cannot be completed by
+  // sending someone else's browser through Cognito with it.
+  return { query: forwarded.toString(), setCookie: browserBindingCookie(signedState, stateKey) };
+}
+
+/**
+ * True when every `resource` (RFC 8707) the request names is on this server's
+ * own origin, or it names none. An app asks for a token for the MCP server it is
+ * connecting to; a `resource` elsewhere means another server pointed it here to
+ * obtain a cogDepot token it would then be handed, so that is refused.
+ */
+function resourcesNameThisServer(params: URLSearchParams, config: OAuthConfig): boolean {
+  const own = new URL(config.resource).origin;
+  return params.getAll("resource").every((resource) => {
+    // No backslash and no userinfo: parsers disagree on both, so a value that
+    // only this parser reads as this server is refused rather than trusted.
+    if (resource.includes("\\")) return false;
+    try {
+      const parsed = new URL(resource);
+      return parsed.origin === own && parsed.username === "" && parsed.password === "";
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * Answers Cognito's redirect to this server's callback (relay mode).
+ *
+ * The browser binding is checked first: the request must carry the cookie
+ * /oauth/authorize set for this state (see browserBindingMatches), so a state
+ * arriving in a browser it was not handed to is refused without being spent.
+ * Then the signed state (signature, age, a nonce this container has not seen;
+ * see verifyRelayState), and the redirect it carries is checked again against
+ * the app's pinned list, so even a leaked key cannot send the browser anywhere
+ * else. Only then is the browser sent to the app's redirect URI with Cognito's
+ * `code`, or its `error` and `error_description`, the app's own `state`, and
+ * `iss` equal to the advertised issuer, on success and on error alike, and the
+ * binding cookie is cleared. Anything that does not check out is a plain-text
+ * 400 that names no address, redirects nowhere and leaves the cookie to expire.
+ */
+function relayCallback(
+  url: URL,
+  cookieHeader: string | null,
+  relay: RelayContext,
+  stateKey: string | undefined,
+  nowSeconds: number,
+): Response {
+  if (stateKey === undefined) return callbackRefused("relay mode is off");
+  const states = url.searchParams.getAll("state");
+  if (states.length !== 1) return callbackRefused("malformed");
+  const stateToken = states[0] ?? "";
+  // Checked before the state, so a state arriving in the wrong browser is not
+  // also spent there.
+  if (!browserBindingMatches(cookieHeader, stateToken, stateKey)) return callbackRefused("browser");
+  const verdict = verifyRelayState(stateToken, stateKey, nowSeconds, relay.usedStateNonces);
+  if (typeof verdict === "string") return callbackRefused(verdict);
+  const client = allowlistedClient(verdict.clientId);
+  if (!client || !client.redirectUris.includes(verdict.redirectUri)) return callbackRefused("not allowlisted");
+
+  const target = new URL(verdict.redirectUri);
+  const codes = url.searchParams.getAll("code");
+  const errors = url.searchParams.getAll("error");
+  if (codes.length === 1 && errors.length === 0) {
+    target.searchParams.set("code", codes[0] ?? "");
+  } else {
+    // An error from Cognito is passed on; anything else (no code, two codes, a
+    // code beside an error) is answered as a server error rather than guessed at.
+    const descriptions = url.searchParams.getAll("error_description");
+    const passOn = errors.length === 1 && codes.length === 0;
+    target.searchParams.set("error", passOn ? (errors[0] ?? "server_error") : "server_error");
+    if (passOn && descriptions.length === 1) target.searchParams.set("error_description", descriptions[0] ?? "");
+  }
+  if (verdict.appState !== undefined) target.searchParams.set("state", verdict.appState);
+  target.searchParams.set("iss", relay.config.resource);
+  return new Response(null, {
+    status: 302,
+    headers: { location: target.toString(), "cache-control": "no-store", "set-cookie": CLEAR_BROWSER_BINDING_COOKIE },
+  });
+}
+
+/** The callback's refusal: plain text, uncached, and never a redirect. */
+function callbackRefused(reason: string): Response {
+  return new Response(`${OAUTH_CALLBACK_REFUSED} (${reason})\n`, {
+    status: 400,
+    headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+  });
 }
 
 /**
  * The token form to forward, with an allowlisted app's client id swapped for the
  * public client id, or the refusal to answer instead.
  *
- * Same scope as relayedAuthorizeQuery: unchanged unless the public id is set and
- * `client_id` names an allowlisted app. Every grant is mapped, so a refresh keeps
- * working after the first hour; an authorization-code exchange must also carry
- * one pinned `redirect_uri`, or it is answered 400 `invalid_grant`, the error for
- * a redirect that does not match. The code and `code_verifier` go through
- * untouched, so Cognito checks PKCE as before.
+ * Same scope as relayedAuthorizeQuery: unchanged outside relay mode, and unless
+ * the request names an allowlisted app, by `client_id` or, for a client
+ * assertion with no `client_id`, by the assertion's `iss`. Every grant is
+ * mapped, so a refresh keeps working after the first hour.
+ *
+ * - An app that authenticates with private_key_jwt must send exactly one JWT
+ *   client assertion, checked in full on every grant (see
+ *   createClientAssertionVerifier), or the answer is 401 `invalid_client`.
+ * - An authorization-code exchange must carry one pinned `redirect_uri`, or it is
+ *   answered 400 `invalid_grant`. It is then rewritten to this server's
+ *   callback, the redirect Cognito issued the code to.
+ * - Every RFC 8707 `resource`, on every grant, must be on this server's origin,
+ *   or the answer is 400 `invalid_target` (see resourcesNameThisServer). It is
+ *   then dropped, as Cognito rejects it.
+ * - The assertion is not forwarded: Cognito sees the public client, which
+ *   authenticates with nothing. The code and `code_verifier` go through
+ *   untouched, so Cognito checks PKCE as before.
  */
-function relayedTokenForm(
+async function relayedTokenForm(
   form: string,
-  config: OAuthConfig,
-): { body: string; mapped: boolean } | Response {
-  const unchanged = { body: form, mapped: false };
-  if (!config.publicClientId) return unchanged;
+  relay: RelayContext,
+  stateKey: string | undefined,
+): Promise<{ body: string; mapped: boolean } | Response> {
+  const unchanged = { body: withoutResourceParam(form), mapped: false };
+  const { publicClientId } = relay.config;
+  if (!publicClientId || stateKey === undefined) return unchanged;
   const params = new URLSearchParams(form);
-  const client = allowlistedClient(params.get("client_id"));
+  const named = params.getAll("client_id");
+  const assertions = params.getAll("client_assertion");
+  const assertionTypes = params.getAll("client_assertion_type");
+  const claimed =
+    named.length > 0
+      ? named[0]
+      : assertions.length === 1 && assertionTypes[0] === JWT_BEARER_ASSERTION_TYPE
+        ? assertionIssuer(assertions[0] ?? "")
+        : undefined;
+  const client = allowlistedClient(claimed);
   if (!client) return unchanged;
-  if (params.get("grant_type") === "authorization_code" && !hasPinnedRedirect(params, client)) {
-    return jsonResponse({ error: "invalid_grant", error_description: OAUTH_REDIRECT_URI_REFUSED }, 400);
+  // A repeated parameter is a malformed request (RFC 6749 3.1), not a failed
+  // client authentication, so it is not answered as one.
+  if (named.length > 1) {
+    return jsonResponse({ error: "invalid_request", error_description: OAUTH_CLIENT_ID_REPEATED }, 400);
   }
-  params.set("client_id", config.publicClientId);
+
+  if (client.tokenEndpointAuthMethod === "private_key_jwt") {
+    const assertion = assertions[0];
+    if (
+      assertion === undefined ||
+      assertions.length !== 1 ||
+      assertionTypes.length !== 1 ||
+      assertionTypes[0] !== JWT_BEARER_ASSERTION_TYPE
+    ) {
+      return invalidClient("a single JWT client assertion is required");
+    }
+    try {
+      await relay.verifyAssertion(assertion, client);
+    } catch (error) {
+      return invalidClient(error instanceof ClientAssertionError ? error.message : "client assertion check failed");
+    }
+  }
+
+  if (params.get("grant_type") === "authorization_code") {
+    if (pinnedRedirect(params, client) === undefined) {
+      return jsonResponse({ error: "invalid_grant", error_description: OAUTH_REDIRECT_URI_REFUSED }, 400);
+    }
+    params.set("redirect_uri", relay.callbackUrl);
+  }
+  if (!resourcesNameThisServer(params, relay.config)) {
+    return jsonResponse({ error: "invalid_target", error_description: OAUTH_RESOURCE_REFUSED }, 400);
+  }
+  params.delete("resource");
+  params.delete("client_assertion");
+  params.delete("client_assertion_type");
+  params.set("client_id", publicClientId);
   return { body: params.toString(), mapped: true };
 }
 
-/** True when `redirect_uri` appears exactly once and the client's document lists it. */
-function hasPinnedRedirect(params: URLSearchParams, client: AllowlistedClient): boolean {
+/**
+ * The 401 for a client assertion that did not check out. The detail goes to the
+ * log, not the caller, who gets one fixed description.
+ */
+function invalidClient(detail: string): Response {
+  process.stderr.write(`mcp: client assertion refused: ${detail.replace(/[\r\n]+/g, " ")}\n`);
+  return jsonResponse({ error: "invalid_client", error_description: OAUTH_CLIENT_ASSERTION_REFUSED }, 401);
+}
+
+/**
+ * The request's `redirect_uri` when it appears exactly once and the client's
+ * document lists it, compared as an exact string; otherwise undefined.
+ */
+function pinnedRedirect(params: URLSearchParams, client: AllowlistedClient): string | undefined {
   const redirects = params.getAll("redirect_uri");
-  return redirects.length === 1 && client.redirectUris.includes(redirects[0] ?? "");
+  const redirect = redirects[0];
+  return redirects.length === 1 && redirect !== undefined && client.redirectUris.includes(redirect)
+    ? redirect
+    : undefined;
 }
 
 /**

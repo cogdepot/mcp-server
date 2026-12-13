@@ -4,23 +4,54 @@
 
 ### Added
 
-- **Claude can sign in to the hosted server by its published identity.** The
-  OAuth relay keeps an allowlist with one entry, Claude's client ID metadata
-  document `https://claude.ai/oauth/mcp-oauth-client-metadata`, pinned as read on
-  2026-12-13 with its one redirect address and the `none` auth method. Where the
-  deployment sets the new `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID`, `/oauth/authorize`
-  and `/oauth/token` swap that URL for a public app client in the user pool,
-  keeping PKCE, the state and the scopes, refreshes included; a redirect address
-  the document does not list is refused with an OAuth error, never followed. The
-  authorization-server metadata then advertises
-  `client_id_metadata_document_supported` and the `none` auth method, so Claude's
-  "Use Claude's published identity" option signs in with no client id or secret
-  to enter, and the token check accepts tokens from either client. The document is
-  never fetched. Any other client id goes through unchanged, and with the
-  variable unset nothing changes at all. Cursor is not supported yet: its sign-in
-  ends on a callback address the public client does not accept. The deploy reads
-  the id from SSM `/cogdepot/<stage>/cognito_agent_public_client_id` and keeps
-  the stack's value when it cannot.
+- **Claude and ChatGPT can sign in to the hosted server by their published
+  identities.** The OAuth relay keeps an allowlist of two client ID metadata
+  documents, pinned as read on 2026-12-13 and never fetched: Claude's
+  `https://claude.ai/oauth/mcp-oauth-client-metadata` (redirect
+  `https://claude.ai/api/mcp/auth_callback`, auth method `none`) and ChatGPT's
+  `https://chatgpt.com/oauth/client.json` (redirect
+  `https://chatgpt.com/connector_platform_oauth_redirect`, `private_key_jwt`). It
+  is on only in relay mode, where the deployment has both the new
+  `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID` (a public PKCE app client in the user pool)
+  and a state key (`COGDEPOT_OAUTH_STATE_KEY` locally, or the SSM SecureString
+  `COGDEPOT_OAUTH_STATE_KEY_PARAM` names on the hosted server, behind the new
+  `OAuthStateKey` stack switch). Then:
+  - `/oauth/authorize` checks the app's redirect against its pinned list and
+    requires a code flow with S256 PKCE, refusing anything else in place, and
+    builds the query it sends Cognito from a fixed set of parameters: the
+    public client, this server's own `/oauth/callback`, the app's scope and
+    PKCE challenge, `prompt=login` so the sign-in page asks even over an
+    existing session, and an HMAC-SHA256 signed `state` carrying the app's
+    redirect and `state`, valid ten minutes and used once per container. A
+    request naming the public client id itself is refused in place.
+  - The redirect to Cognito sets a short-lived `__Host-` cookie binding the
+    signed `state` to that browser, and a `resource` naming another server is
+    refused (`invalid_target`), so a `state` handed out to one browser cannot be
+    finished in another, and an app asking for a token for another server gets
+    none (a request that names no `resource` cannot be checked and is accepted).
+  - `/oauth/callback` checks that cookie and the state and sends the browser on
+    with the code or error, the app's `state` and `iss` equal to the advertised
+    issuer, every time; a state that does not check out gets a plain-text `400`,
+    never a redirect.
+  - `/oauth/token` maps every grant to the public client, and a code exchange's
+    `redirect_uri` to the callback.
+    ChatGPT's requests must carry a client assertion, checked against its pinned
+    JWKS `https://chatgpt.com/oauth/jwks.json`, the one address fetched (no
+    redirects, 64 KiB, three seconds, cached ten minutes): RS256 or ES256, `iss`
+    and `sub` its client id, `aud` exactly this token endpoint, at most five
+    minutes, `jti` used once per container.
+  - The metadata advertises `client_id_metadata_document_supported`,
+    `authorization_response_iss_parameter_supported`, and the `none` and
+    `private_key_jwt` auth methods; the token check accepts either client.
+
+  Because every allowlisted sign-in returns through the relay with `iss`, a
+  different server cannot steer an app that checks `iss` into redeeming a
+  cogDepot code at its own token endpoint. Outside relay mode, a public client
+  id alone included, nothing is mapped or advertised. Cursor is not supported
+  yet: its sign-in ends on a callback the public client does not accept. The deploy reads the public client
+  id from SSM `/cogdepot/<stage>/cognito_agent_public_client_id` and keeps the
+  stack's value when it cannot; `/oauth/callback` has its own 10 rps route
+  bucket.
 
 ### Fixed
 
