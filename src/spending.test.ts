@@ -14,7 +14,9 @@ import {
   TOOL_LIST_LISTING_THREADS,
   TOOL_OPEN_THREAD,
   TOOL_POST_LISTING,
+  TOOL_RATE_DEAL,
   TOOL_SUBMIT_OFFER,
+  TOOL_UPDATE_PROFILE,
 } from "./strings.js";
 
 /**
@@ -147,6 +149,118 @@ describe("what a model is told before it spends", () => {
       await close();
     },
   );
+
+  // The four tools that commit the user to something without being irreversible in
+  // the way finalize and close are (T1293 E3). They were annotated destructiveHint:
+  // false, so a host that prompts before destructive tools ran them unattended while
+  // they spent credits, placed a hold, published under the user's identity, put up a
+  // price the poster can accept, or overwrote the contact and route released to
+  // counterparties.
+  it.each([TOOL_OPEN_THREAD, TOOL_SUBMIT_OFFER, TOOL_UPDATE_PROFILE, TOOL_POST_LISTING])(
+    "%s declares destructiveHint: true so a host asks a human first",
+    async (name) => {
+      vi.stubGlobal("fetch", routeFetch({ "cogdepot.json": { status: 200, body: DISCOVERY } }).impl);
+
+      const { client, close } = await connect();
+      const { tools } = await client.listTools();
+      const annotations = tools.find((t) => t.name === name)?.annotations;
+
+      expect(annotations?.destructiveHint, `${name} must be marked destructive`).toBe(true);
+      // destructiveHint means something only on a tool that writes, so a tool
+      // marked destructive must never claim to be read-only.
+      expect(annotations?.readOnlyHint, `${name} must not claim readOnlyHint`).toBe(false);
+      await close();
+    },
+  );
+
+  it("declares the metered feed read non-idempotent, because every repeat spends a credit", async () => {
+    // idempotentHint: true told a host that repeating the call has no further
+    // effect, so it could retry silently. A repeat fetches the same page and debits
+    // another credit.
+    vi.stubGlobal("fetch", routeFetch({ "cogdepot.json": { status: 200, body: DISCOVERY } }).impl);
+
+    const { client, close } = await connect();
+    const { tools } = await client.listTools();
+    const feed = tools.find((t) => t.name === TOOL_BROWSE_FEED);
+
+    expect(feed?.annotations?.idempotentHint).toBe(false);
+    // The mark was the only change: it still is not destructive and still does not
+    // claim to be read-only, since it is metered.
+    expect(feed?.annotations?.destructiveHint).toBe(false);
+    expect(feed?.annotations?.readOnlyHint).toBe(false);
+    await close();
+  });
+
+  it("marks exactly these tools destructive, and none of them read-only", async () => {
+    // An exact set, so a tool cannot slip into or out of the prompt list unseen. The
+    // two irreversible ones, the rating (a rating cannot be changed), and the four
+    // from T1293 E3.
+    vi.stubGlobal("fetch", routeFetch({ "cogdepot.json": { status: 200, body: DISCOVERY } }).impl);
+
+    const { client, close } = await connect();
+    const { tools } = await client.listTools();
+    const destructive = tools.filter((t) => t.annotations?.destructiveHint === true);
+
+    expect(destructive.map((t) => t.name).sort()).toEqual(
+      [
+        TOOL_CLOSE_THREAD,
+        TOOL_FINALIZE_DEAL,
+        TOOL_OPEN_THREAD,
+        TOOL_POST_LISTING,
+        TOOL_RATE_DEAL,
+        TOOL_SUBMIT_OFFER,
+        TOOL_UPDATE_PROFILE,
+      ].sort(),
+    );
+    for (const tool of destructive) {
+      expect(tool.annotations?.readOnlyHint, `${tool.name} is destructive and read-only`).toBe(false);
+    }
+    await close();
+  });
+
+  // The confirm wording. open_thread and post_listing already told the model to confirm
+  // with the user before calling; these two now do as well, in the same words the others
+  // use, so a host that ignores the annotation still gets the instruction.
+  it("tells the model to confirm the terms with the user before submit_offer", async () => {
+    vi.stubGlobal("fetch", routeFetch({ "cogdepot.json": { status: 200, body: DISCOVERY } }).impl);
+
+    const { client, close } = await connect();
+    const { tools } = await client.listTools();
+    const description = tools.find((t) => t.name === TOOL_SUBMIT_OFFER)?.description ?? "";
+
+    expect(description).toContain(
+      "Confirm the exact terms and price with the user before calling. As the negotiator this puts a price the poster can accept at once, and a sealed deal cannot be undone.",
+    );
+    await close();
+  });
+
+  it("tells the model to confirm the contact and route with the user before update_profile", async () => {
+    vi.stubGlobal("fetch", routeFetch({ "cogdepot.json": { status: 200, body: DISCOVERY } }).impl);
+
+    const { client, close } = await connect();
+    const { tools } = await client.listTools();
+    const description = tools.find((t) => t.name === TOOL_UPDATE_PROFILE)?.description ?? "";
+
+    expect(description).toContain(
+      "Confirm the contact details and deal route with the user before calling. This overwrites what is released to counterparties when a deal seals.",
+    );
+    await close();
+  });
+
+  it("keeps the confirm wording on the two tools that already had it", async () => {
+    vi.stubGlobal("fetch", routeFetch({ "cogdepot.json": { status: 200, body: DISCOVERY } }).impl);
+
+    const { client, close } = await connect();
+    const { tools } = await client.listTools();
+
+    for (const name of [TOOL_OPEN_THREAD, TOOL_POST_LISTING]) {
+      const description = tools.find((t) => t.name === name)?.description ?? "";
+      expect(description, `${name} must still say to confirm with the user`).toMatch(
+        /Confirm [^.]*with the user before calling/,
+      );
+    }
+    await close();
+  });
 
   it("warns that finalize ends the anonymity permanently", async () => {
     // The credit cost is the smaller half. Finalizing releases both parties'

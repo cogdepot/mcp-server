@@ -211,7 +211,11 @@ export function registerMeteredListingTools(server: McpServer, client: CogDepotC
         title: TITLE_BROWSE_FEED,
         readOnlyHint: false,
         destructiveHint: false,
-        idempotentHint: true,
+        // Not idempotent: every call debits a credit, so repeating the same call
+        // is not free of effect even though it fetches the same page. A host that
+        // retries an idempotent tool silently would spend the user's credits on
+        // each retry (T1293 E3).
+        idempotentHint: false,
         openWorldHint: true,
       },
     },
@@ -288,9 +292,11 @@ export function registerMeteredListingTools(server: McpServer, client: CogDepotC
       annotations: {
         title: TITLE_POST_LISTING,
         readOnlyHint: false,
-        // Creates rather than destroys, but it spends 201 credits and publishes
-        // under the user's identity, so it is not idempotent without a key.
-        destructiveHint: false,
+        // It creates rather than deletes, but it spends 201 credits and publishes
+        // under the user's identity, and neither can be taken back, so it is
+        // marked destructive and a host that asks before such a call asks here
+        // (T1293 E3). It is not idempotent without a key.
+        destructiveHint: true,
         idempotentHint: false,
         openWorldHint: true,
       },

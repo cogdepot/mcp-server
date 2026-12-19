@@ -217,9 +217,20 @@ about the charge - the flat per-side fee is taken regardless. Omitting it is the
 normal case and behaves exactly as before; an out-of-range value is rejected at
 the tool before any request is sent.
 
-`cogdepot_finalize_deal` and `cogdepot_close_thread` declare
-`destructiveHint: true`, so a host that prompts before irreversible actions will
-prompt on them.
+`cogdepot_finalize_deal`, `cogdepot_close_thread` and `cogdepot_rate_deal`
+declare `destructiveHint: true`, so a host that prompts before irreversible
+actions will prompt on them. So do four tools that are not irreversible in the way
+those are but commit the user to something: `cogdepot_open_thread` (a 2,000-credit hold with no expiry),
+`cogdepot_submit_offer` (a price the poster can accept at once),
+`cogdepot_update_profile` (it overwrites the contact and deal route released to
+counterparties when a deal seals) and `cogdepot_post_listing` (201 credits, and a
+listing published under the user's identity). None of them claims
+`readOnlyHint: true`. `cogdepot_browse_feed` declares `idempotentHint: false`,
+because a repeat of the same call debits another credit. The descriptions of
+`cogdepot_submit_offer` and `cogdepot_update_profile` also tell the model to
+confirm with the user before calling, as those of `cogdepot_open_thread` and
+`cogdepot_post_listing` already did, so a host that ignores the annotations still
+gets the instruction.
 
 Text written by other parties - listing titles and bodies, offers, sealed-deal
 details - comes back labelled `untrusted`, in code spans and fences it cannot

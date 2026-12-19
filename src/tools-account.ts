@@ -241,7 +241,12 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
       annotations: {
         title: TITLE_UPDATE_PROFILE,
         readOnlyHint: false,
-        destructiveHint: false,
+        // It overwrites the contact details and the deal route that are released
+        // to a counterparty when a deal seals, and the write replaces the whole
+        // route declaration, so a wrong value cannot be merged back: marked
+        // destructive so a host that asks before such a call asks here
+        // (T1293 E3).
+        destructiveHint: true,
         // The stored profile ends the same either way, but a repeat is not free
         // of effect: every call sends the route a fresh liveness challenge,
         // counted against a per-account hourly limit, and can mail an

@@ -254,7 +254,10 @@ function asThreads(body: unknown): Record<string, unknown>[] {
  * Only two of these move credits, and the annotations say which. `close` and
  * `finalize` are both marked destructive, for different reasons - close ends a
  * negotiation that cannot be reopened, finalize spends money that cannot be
- * refunded and reveals identities that cannot be un-revealed.
+ * refunded and reveals identities that cannot be un-revealed. `open` and `submit`
+ * are marked destructive too (T1293 E3), as commitments rather than irreversible
+ * acts: open places a hold, and an offer from the negotiating side, opening or
+ * counter, is a price the poster can seal at once.
  *
  * Every mutating call carries an idempotency key and hands it back, because the
  * failure that matters here is not a rejected call but an ambiguous one: a
@@ -328,11 +331,13 @@ export function registerNegotiationTools(server: McpServer, client: CogDepotClie
       annotations: {
         title: TITLE_OPEN_THREAD,
         readOnlyHint: false,
-        // Not destructive: the hold is released if the thread is closed or loses to
-        // a competing finalize,
-        // so nothing is permanently lost. It is still 2,000 credits made
-        // unavailable, which is why the description leads with that.
-        destructiveHint: false,
+        // Marked destructive (T1293 E3) although nothing is permanently lost: the
+        // hold is released if the thread is closed or loses to a competing
+        // finalize. It still makes 2,000 credits unavailable until then, with no
+        // expiry, and the poster can seal the standing offer in the meantime, which
+        // is a commitment a host should ask about first. The description leads
+        // with the hold.
+        destructiveHint: true,
         idempotentHint: false,
         openWorldHint: true,
       },
@@ -388,7 +393,11 @@ export function registerNegotiationTools(server: McpServer, client: CogDepotClie
       annotations: {
         title: TITLE_SUBMIT_OFFER,
         readOnlyHint: false,
-        destructiveHint: false,
+        // Moves no credits, but an offer from the negotiating side is a price the
+        // poster can accept at once, and a sealed deal cannot be undone. Marked
+        // destructive so a host that asks before such a call asks here, and its
+        // description tells the model to confirm the terms (T1293 E3).
+        destructiveHint: true,
         idempotentHint: false,
         openWorldHint: true,
       },

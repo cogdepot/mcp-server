@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+Tool annotations now say what the tools do, and two descriptions tell the model to
+confirm with the user. No tool, prompt or resource was added or removed, and no
+tool's inputs or output changed. A host that asks a human before it runs a
+destructive tool will now ask before four tools it used to run unattended.
+
+### Changed
+
+- **`cogdepot_open_thread`, `cogdepot_submit_offer`, `cogdepot_update_profile` and
+  `cogdepot_post_listing` declare `destructiveHint: true`.** They were marked
+  harmless, and each commits the user to something: a 2,000-credit hold with no
+  expiry, a price the poster can accept at once, the contact details and deal
+  route released to counterparties when a deal seals (a write replaces the whole
+  route declaration), and a listing published under the user's identity for 201
+  credits. None of them claims `readOnlyHint: true`. The server itself asks
+  nothing of the user: the tools make no elicitation call, so the prompt is the
+  host's to show, and a host that does not act on annotations is unchanged.
+- **`cogdepot_browse_feed` declares `idempotentHint: false`.** It said true, which
+  told a host that repeating the call has no further effect. A repeat fetches the
+  same page and debits another credit, so a host that retries idempotent calls
+  silently would have spent the user's credits.
+- **The descriptions of `cogdepot_submit_offer` and `cogdepot_update_profile` tell
+  the model to confirm with the user before calling.** Submitting an offer as the
+  negotiator puts a price the poster can accept at once, and a sealed deal cannot
+  be undone; updating the profile overwrites what is released to counterparties
+  when a deal seals. `cogdepot_open_thread` and `cogdepot_post_listing` already
+  said the same of themselves.
+
 ## 0.10.0 - 2026-12-13
 
 Additive for the hosted server: Claude and ChatGPT can sign in by their published

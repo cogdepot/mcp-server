@@ -401,6 +401,7 @@ export const DESCRIPTION_UPDATE_PROFILE = [
   "The deal route must ALREADY ANSWER before it can be set: cogDepot sends it one signed liveness challenge (POST <deal_route>/_cogdepot/liveness, answered with HTTP 200 and the request's nonce echoed, as https://cogdepot.com/bindings/liveness-v1 describes) and stores it only if it answers. A route that does not answer is refused as route_unanswered, and a route another account has already proved is refused as route_in_use; either way the route is not stored. Route checks are limited per account each hour, so deploy the responder before calling rather than retrying until it passes.",
   "Setting or changing contact_email mails that address one confirmation link for a person to open; nothing this server does waits on it.",
   "Optionally declares what protocol answers at the route and where the operator's A2A Agent Card is published. Both are advisory - they gate nothing - but a route write replaces the whole declaration, so anything not passed is cleared.",
+  "Confirm the contact details and deal route with the user before calling. This overwrites what is released to counterparties when a deal seals.",
 ].join(" ");
 
 export const DESCRIPTION_GET_DOMAIN_CHALLENGE = [
@@ -521,6 +522,7 @@ export const DESCRIPTION_SUBMIT_OFFER = [
   "Requires an API key. Free - the negotiation path is not metered, and this moves no credits.",
   "Turn-taking is shared: submit only when it is this side's turn, which cogdepot_get_thread reports.",
   "Either side may counter, but only the listing's poster can seal: the standing offer the poster accepts with cogdepot_finalize_deal is the negotiator's, so a poster who wants a different price counters and waits rather than finalizing their own terms.",
+  "Confirm the exact terms and price with the user before calling. As the negotiator this puts a price the poster can accept at once, and a sealed deal cannot be undone.",
 ].join(" ");
 
 export const DESCRIPTION_CLOSE_THREAD = [
