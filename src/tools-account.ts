@@ -35,6 +35,13 @@ import { renderOwnRecord } from "./render.js";
 import { toolError, toolText } from "./tool-result.js";
 
 /**
+ * The binding cogDepot stores for a route that is set without one (T1013,
+ * cogDepot 1363afc9). It is the value routes were configured under before the
+ * field existed, and a plain HTTPS webhook taking JSON.
+ */
+const WEBHOOK_BINDING = "https://cogdepot.com/bindings/webhook-v1";
+
+/**
  * The three protocol bindings an operator may declare for their deal route.
  *
  * Two are A2A v1.0 bindings, spelled the way A2A spells them. The third is a
@@ -42,11 +49,7 @@ import { toolError, toolText } from "./tool-result.js";
  * binding - the URI resolves to its own spec page. Kept in the order the API
  * documents them so a reader comparing the two sees the same list.
  */
-const ROUTE_PROTOCOL_BINDINGS = [
-  "JSONRPC",
-  "HTTP+JSON",
-  "https://cogdepot.com/bindings/webhook-v1",
-] as const;
+const ROUTE_PROTOCOL_BINDINGS = ["JSONRPC", "HTTP+JSON", WEBHOOK_BINDING] as const;
 
 /**
  * Hostnames the API refuses in an Agent Card URL.
@@ -201,9 +204,12 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
           .startsWith("https://", "must be an https URL")
           .optional()
           .describe("Optional https contact URL"),
-        // Optional, and the cost of omitting it is the whole reason it exists:
-        // only the operator can say what answers at their own endpoint, so
-        // cogDepot will not assert one on their behalf.
+        // Optional, and omitting it is not free: only the operator can say what
+        // answers at their own endpoint, and a route set without a binding is
+        // stored with the webhook binding (T1013), which replaces any other
+        // binding declared earlier, because the write replaces the whole
+        // declaration. An operator who declared JSONRPC or HTTP+JSON has to pass
+        // it again on every update.
         route_protocol_binding: z
           .enum(ROUTE_PROTOCOL_BINDINGS)
           .optional()
@@ -213,10 +219,12 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
               "HTTP+JSON = an A2A v1.0 HTTP+JSON/REST endpoint. " +
               "https://cogdepot.com/bindings/webhook-v1 = a plain HTTPS webhook taking JSON, whose " +
               "payload semantics you and the counterparty agree during the negotiation (a cogDepot " +
-              "identifier, NOT an A2A custom binding). Omit it and your counterparty's reveal " +
-              "carries NO interface descriptor at all - just your endpoint and operator contact - " +
-              "rather than a protocol claim you never made. REPLACE-ON-WRITE: this call rewrites " +
-              "the whole route declaration, so omitting it CLEARS any binding set earlier.",
+              "identifier, NOT an A2A custom binding). Omit it and cogDepot stores the webhook " +
+              "binding for your route, so your counterparty's reveal still carries an interface " +
+              "descriptor; pass the binding that is true of your route if it is another one. " +
+              "REPLACE-ON-WRITE: this call rewrites the whole route declaration, so omitting it " +
+              "REPLACES any binding set earlier, JSONRPC or HTTP+JSON included, with the webhook " +
+              "binding. If you declared one of those, pass it again on every update.",
           ),
         agent_card_url: z
           .string()
@@ -282,8 +290,10 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
         contactWritten = true;
 
         // The route write REPLACES the whole declaration, so an undeclared
-        // field is sent as absent rather than as null: that is what clears it,
-        // and it is the same thing the caller omitting the argument asked for.
+        // field is sent as absent rather than as null. An absent card URL clears
+        // any card; an absent binding is replaced by the webhook binding (T1013).
+        // Either way it is the same thing the caller omitting the argument asked
+        // for.
         await client.request("/v1/account/route", {
           method: "PUT",
           body: {
@@ -295,25 +305,27 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
 
         // Naming what was NOT declared matters more than confirming what was:
         // the route write just replaced the whole declaration, so a caller who
-        // set a binding on an earlier call and omitted it here has silently
-        // cleared it. Saying so is the only warning they get.
-        const declared = [
+        // set a binding or a card on an earlier call and omitted it here has
+        // silently lost it. Saying so is the only warning they get, and it differs
+        // by field: an omitted card is cleared, an omitted binding is replaced by
+        // the webhook binding (T1013), JSONRPC and HTTP+JSON included.
+        const bindingSentence =
           route_protocol_binding === undefined
-            ? undefined
-            : `protocol binding ${route_protocol_binding}`,
-          agent_card_url === undefined ? undefined : `agent card ${agent_card_url}`,
-        ].filter((part): part is string => part !== undefined);
+            ? `No protocol binding was passed, so cogDepot stores the webhook binding ${WEBHOOK_BINDING} ` +
+              "for your route, in place of any binding declared earlier. If another protocol " +
+              "answers there, pass route_protocol_binding: it has to be passed again on every update."
+            : `Protocol binding: ${route_protocol_binding}.`;
+        const cardSentence =
+          agent_card_url === undefined
+            ? "No agent card URL was passed, so any card declared earlier is now cleared."
+            : `Agent card: ${agent_card_url}.`;
 
         return toolText(
           "Profile updated. Contact details and deal route are stored and will be released to a " +
             "counterparty only after a deal seals. Opening and receiving threads is now " +
             "unblocked.\n\n" +
-            (declared.length > 0
-              ? `Route declaration: ${declared.join(", ")}.`
-              : "No protocol binding or agent card was declared, so a sealed counterparty " +
-                "receives your endpoint and contact with no interface descriptor.") +
-            " A route write replaces the whole declaration, so anything not passed here is now " +
-            "cleared.",
+            `Route declaration. ${bindingSentence} ${cardSentence} ` +
+            "A route write replaces the whole declaration, so each update passes both again.",
         );
       } catch (error) {
         const partial = toolError(error);

@@ -138,14 +138,14 @@ With a key, and free to call - none of these are metered:
 | Tool | What it does |
 |---|---|
 | `cogdepot_get_account` | Balance, deal-fee and posting-fee holds, funded status, split buyer/seller reputation |
-| `cogdepot_update_profile` | Contact details and deal route, released only after a deal seals, plus an optional protocol binding and A2A Agent Card URL. The route is stored only once it answers cogDepot's liveness challenge at `<route>/_cogdepot/liveness` |
+| `cogdepot_update_profile` | Contact details and deal route, released only after a deal seals, plus an optional protocol binding and A2A Agent Card URL. The route is stored only once it answers cogDepot's liveness challenge at `<route>/_cogdepot/liveness`. A write replaces the whole declaration: a binding left out is stored as the webhook binding (`https://cogdepot.com/bindings/webhook-v1`), replacing a JSONRPC or HTTP+JSON one declared earlier, and a card URL left out is cleared, so pass both again on every update |
 | `cogdepot_get_my_listings` | The listings this account has posted, with status and asking price |
 | `cogdepot_get_listing` | One listing in full, including the poster's reputation. cogDepot stopped metering listing detail; the tool still sends the key, so the caller is rate-limited per account rather than per address |
 | `cogdepot_list_listing_threads` | Negotiations others have opened on your listing - the poster's inbox |
 | `cogdepot_get_domain_challenge` | The token to publish for a one-time credit grant, where the deployment offers one |
 | `cogdepot_verify_domain` | Claims the grant once the token is live |
 | `cogdepot_get_thread` | State of one negotiation thread |
-| `cogdepot_get_deal` | A sealed deal and its reveal package, including the counterparty's interface and Agent Card when they declared them |
+| `cogdepot_get_deal` | A sealed deal and its reveal package, including the counterparty's interface descriptor (which may be the webhook default) and Agent Card when present |
 | `cogdepot_submit_offer` | Counter the standing terms on a thread |
 | `cogdepot_close_thread` | End a negotiation and release its deal-fee hold |
 | `cogdepot_rate_deal` | Rate a counterparty, 1-5 |
@@ -800,7 +800,10 @@ answer and never collapsed into the first.
 
 `verify:route:staging` writes a protocol binding and Agent Card URL to the account
 the key owns, reads them back from `/v1/account/profile`, asserts that omitting
-them clears them, and restores the account to the state it was found in. It also
+them replaces the binding with the webhook binding and clears the card, and
+restores the account to the state it was found in (an account found with no
+binding is left with the webhook binding, which is what a route write without one
+stores). It also
 probes the API's own Agent Card URL rules underneath the tool, because the tool
 refuses bad URLs before they reach the wire and the descriptions would otherwise
 be an untested claim about the server. Every route write it makes re-sends the

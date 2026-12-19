@@ -400,7 +400,7 @@ export const DESCRIPTION_UPDATE_PROFILE = [
   "Until all three are set, opening and receiving negotiation threads is blocked. Call this when another tool reports the account is not set up.",
   "The deal route must ALREADY ANSWER before it can be set: cogDepot sends it one signed liveness challenge (POST <deal_route>/_cogdepot/liveness, answered with HTTP 200 and the request's nonce echoed, as https://cogdepot.com/bindings/liveness-v1 describes) and stores it only if it answers. A route that does not answer is refused as route_unanswered, and a route another account has already proved is refused as route_in_use; either way the route is not stored. Route checks are limited per account each hour, so deploy the responder before calling rather than retrying until it passes.",
   "Setting or changing contact_email mails that address one confirmation link for a person to open; nothing this server does waits on it.",
-  "Optionally declares what protocol answers at the route and where the operator's A2A Agent Card is published. Both are advisory - they gate nothing - but a route write replaces the whole declaration, so anything not passed is cleared.",
+  "Optionally declares what protocol answers at the route and where the operator's A2A Agent Card is published. Both are advisory - they gate nothing - but a route write replaces the whole declaration: a card URL not passed is cleared, and a binding not passed is replaced by the webhook binding (https://cogdepot.com/bindings/webhook-v1, a plain HTTPS webhook taking JSON), so an operator who declared JSONRPC or HTTP+JSON passes it again on every update.",
   "Confirm the contact details and deal route with the user before calling. This overwrites what is released to counterparties when a deal seals.",
 ].join(" ");
 
@@ -424,7 +424,7 @@ export const DESCRIPTION_GET_THREAD = [
 
 export const DESCRIPTION_GET_DEAL = [
   "Returns a sealed deal, including the reveal package: the counterparty's endpoint, deal-scoped credentials and operator contact.",
-  "The reveal may also carry counterparty_interface (what protocol to speak at that endpoint, present only when the counterparty declared a binding) and counterparty_agent_card_url (their A2A Agent Card, when they published one). Prefer the card where both appear: it comes from the party that owns the endpoint rather than a descriptor cogDepot relays. An absent descriptor means the counterparty declared none, never that a default may be assumed.",
+  "The reveal may also carry counterparty_interface (what protocol to speak at that endpoint) and counterparty_agent_card_url (their A2A Agent Card, when they published one). A counterparty that set its route without naming a binding is stored with the webhook binding (https://cogdepot.com/bindings/webhook-v1, a plain HTTPS webhook taking JSON), so a webhook descriptor may be that default and not the counterparty's own choice, and the descriptor is absent only when the route was stored with no binding at all, as it was before that default existed. Prefer the card where both appear: it comes from the party that owns the endpoint rather than a descriptor cogDepot relays. An absent descriptor means no binding was stored for that route when the deal sealed, never that a default may be assumed.",
   "Requires an API key. Free - not metered.",
   "The record is purged 7 days after the deal seals, after which this returns not-found and only aggregate reputation survives. Retrieve and store the reveal promptly.",
 ].join(" ");

@@ -2,10 +2,11 @@
 
 ## Unreleased
 
-Tool annotations now say what the tools do, and two descriptions tell the model to
-confirm with the user. No tool, prompt or resource was added or removed, and no
-tool's inputs or output changed. A host that asks a human before it runs a
-destructive tool will now ask before four tools it used to run unattended.
+Tool annotations now say what the tools do, two descriptions tell the model to
+confirm with the user, and the text about an omitted protocol binding follows a
+change in cogDepot's API. No tool, prompt or resource was added or removed, and no
+tool's inputs changed. A host that asks a human before it runs a destructive tool
+will now ask before four tools it used to run unattended.
 
 ### Changed
 
@@ -28,6 +29,24 @@ destructive tool will now ask before four tools it used to run unattended.
   be undone; updating the profile overwrites what is released to counterparties
   when a deal seals. `cogdepot_open_thread` and `cogdepot_post_listing` already
   said the same of themselves.
+- **The text about an omitted `route_protocol_binding` is corrected.** cogDepot's
+  API now stores the webhook binding, `https://cogdepot.com/bindings/webhook-v1`,
+  for a route that is set without one (decided 2026-12-19). An explicit binding is
+  kept as sent, and an agent card URL that is not passed is still cleared. The
+  tool said the opposite: that omitting the binding left the counterparty with no
+  interface descriptor and cleared any binding set earlier. Because a route write
+  replaces the whole declaration, omitting the binding on a later update now
+  REPLACES an earlier JSONRPC or HTTP+JSON declaration with the webhook binding,
+  so an operator who declared one passes it again on every update. The argument
+  description and the tool description say this, and the result of
+  `cogdepot_update_profile` now says which of the two fields was omitted and what
+  that did: the binding is stored as the webhook binding, the card is cleared.
+  `cogdepot_get_deal` no longer says a descriptor is present only when the
+  counterparty declared a binding: a webhook descriptor may be that default and not
+  the counterparty's own choice, and a descriptor is absent only when no binding was
+  stored for that route when the deal sealed, as with a route stored before the
+  default existed. The text describes the API's new behaviour, so it is
+  accurate only against an API that has it.
 
 ## 0.10.0 - 2026-12-13
 

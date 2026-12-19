@@ -5,16 +5,19 @@ import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { buildServer } from "./core.js";
 import { resetFactsCacheForTesting } from "./facts.js";
 import { isValidAgentCardUrl } from "./tools-account.js";
-import { TOOL_UPDATE_PROFILE } from "./strings.js";
+import { TOOL_GET_DEAL, TOOL_UPDATE_PROFILE } from "./strings.js";
 
 /**
  * The optional route declaration: route_protocol_binding and agent_card_url.
  *
  * Both are replace-on-write, which is the part a caller gets wrong. A route
  * write replaces the WHOLE declaration, so an agent that sets a binding once
- * and later updates only deal_route has silently cleared it. That behaviour is
- * the API's, not this server's, and the only thing this side can do about it is
- * send exactly what was asked for and say plainly what just happened.
+ * and later updates only deal_route has silently lost it: an omitted card URL is
+ * cleared, and an omitted binding is replaced by the webhook binding (cogDepot
+ * stores that for a route set without one, T1013), JSONRPC and HTTP+JSON
+ * included. That behaviour is the API's, not this server's, and the only thing
+ * this side can do about it is send exactly what was asked for and say plainly
+ * what just happened.
  *
  * The agent card rules are stricter than "an https URL" and the API documents
  * none of them in its OpenAPI - the PUT declares a generic problem+json and
@@ -174,7 +177,7 @@ describe("the optional route declaration", () => {
   });
 
   it("omits an undeclared field entirely rather than sending null", async () => {
-    // Replace-on-write: the API clears what is absent. An explicit null would be
+    // Replace-on-write: the API replaces what is absent. An explicit null would be
     // a different request, and absence is what the caller's omission asked for.
     const { impl, calls } = routeFetch(OK);
     vi.stubGlobal("fetch", impl);
@@ -186,9 +189,148 @@ describe("the optional route declaration", () => {
     expect(body).toEqual({ deal_route: "https://e.com/d" });
     expect("route_protocol_binding" in body).toBe(false);
     expect("agent_card_url" in body).toBe(false);
-    // The caller is told, because this write just cleared anything set earlier.
-    expect(text).toContain("no interface descriptor");
-    expect(text).toContain("cleared");
+    // The caller is told, because this write just replaced anything set earlier,
+    // and the two fields are replaced differently: the card is cleared, the
+    // binding becomes the webhook binding.
+    expect(text).toContain(
+      "No protocol binding was passed, so cogDepot stores the webhook binding https://cogdepot.com/bindings/webhook-v1 for your route, in place of any binding declared earlier.",
+    );
+    expect(text).toContain("it has to be passed again on every update");
+    expect(text).toContain("No agent card URL was passed, so any card declared earlier is now cleared.");
+    // The old text said the opposite, and an agent that read it would believe its
+    // counterparty receives no descriptor.
+    expect(text).not.toMatch(/no interface descriptor/i);
+    await close();
+  });
+
+  it("says the right thing for each combination of declared and omitted", async () => {
+    const WEBHOOK = "https://cogdepot.com/bindings/webhook-v1";
+    const CARD = "https://e.com/.well-known/agent-card.json";
+    const cases: {
+      name: string;
+      args: Record<string, unknown>;
+      has: (string | RegExp)[];
+      lacks: (string | RegExp)[];
+    }[] = [
+      {
+        name: "a binding and a card",
+        args: { route_protocol_binding: "JSONRPC", agent_card_url: CARD },
+        has: ["Protocol binding: JSONRPC.", `Agent card: ${CARD}.`],
+        lacks: [/No protocol binding was passed/, /No agent card URL was passed/],
+      },
+      {
+        name: "a binding and no card",
+        args: { route_protocol_binding: "HTTP+JSON" },
+        has: [
+          "Protocol binding: HTTP+JSON.",
+          "No agent card URL was passed, so any card declared earlier is now cleared.",
+        ],
+        lacks: [/No protocol binding was passed/, /Agent card: /],
+      },
+      {
+        name: "a card and no binding",
+        args: { agent_card_url: CARD },
+        has: [
+          `No protocol binding was passed, so cogDepot stores the webhook binding ${WEBHOOK} for your route, in place of any binding declared earlier.`,
+          `Agent card: ${CARD}.`,
+        ],
+        lacks: [/Protocol binding: /, /No agent card URL was passed/],
+      },
+      {
+        name: "neither",
+        args: {},
+        has: ["No protocol binding was passed", "No agent card URL was passed"],
+        lacks: [/Protocol binding: /, /Agent card: /],
+      },
+      {
+        name: "the webhook binding named outright",
+        args: { route_protocol_binding: WEBHOOK },
+        has: [`Protocol binding: ${WEBHOOK}.`],
+        lacks: [/No protocol binding was passed/],
+      },
+    ];
+
+    for (const c of cases) {
+      const { impl } = routeFetch(OK);
+      vi.stubGlobal("fetch", impl);
+      const { client, close } = await connect();
+      const { isError, text } = await callText(client, TOOL_UPDATE_PROFILE, { ...BASE, ...c.args });
+
+      expect(isError, c.name).toBe(false);
+      for (const want of c.has) expect(text, `${c.name}: ${want}`).toContain(want);
+      for (const unwanted of c.lacks) expect(text, `${c.name}: ${unwanted}`).not.toMatch(unwanted);
+      // Whatever was or was not passed, nothing in the result claims that the
+      // counterparty receives no descriptor, which the API no longer does.
+      expect(text, c.name).not.toMatch(/no interface descriptor/i);
+      await close();
+    }
+  });
+
+  it("tells the model an omitted binding stores the webhook binding and replaces an earlier one", async () => {
+    // The argument description is what a model reads before it decides to leave the
+    // field out, so it is the most important place for this to be true. It used to
+    // say that omitting the binding left the counterparty with NO descriptor and
+    // CLEARED any binding set earlier; the API now stores the webhook binding.
+    const { impl } = routeFetch(OK);
+    vi.stubGlobal("fetch", impl);
+
+    const { client, close } = await connect();
+    const { tools } = await client.listTools();
+    const tool = tools.find((t) => t.name === TOOL_UPDATE_PROFILE);
+    const argument = (
+      tool?.inputSchema as { properties?: Record<string, { description?: string }> } | undefined
+    )?.properties?.["route_protocol_binding"]?.description;
+
+    expect(argument).toContain(
+      "Omit it and cogDepot stores the webhook binding for your route, so your counterparty's reveal still carries an interface descriptor",
+    );
+    expect(argument).toContain(
+      "omitting it REPLACES any binding set earlier, JSONRPC or HTTP+JSON included, with the webhook binding",
+    );
+    expect(argument).toContain("pass it again on every update");
+    expect(argument).not.toMatch(/NO interface descriptor/);
+    expect(argument).not.toMatch(/CLEARS any binding/);
+
+    // The card is still cleared, and its own description still says so.
+    const card = (
+      tool?.inputSchema as { properties?: Record<string, { description?: string }> } | undefined
+    )?.properties?.["agent_card_url"]?.description;
+    expect(card).toContain("omitting it CLEARS any card URL set earlier");
+
+    // And the tool's own description draws the same distinction.
+    expect(tool?.description).toContain(
+      "a card URL not passed is cleared, and a binding not passed is replaced by the webhook binding",
+    );
+    expect(tool?.description).not.toContain("so anything not passed is cleared");
+    await close();
+  });
+
+  it("tells the model a webhook descriptor on a sealed deal may be the default, and when none is present", async () => {
+    // The reveal text used to say a descriptor is present only when the counterparty
+    // declared a binding, and that an absent one means the counterparty declared
+    // none. A route set without a binding is now stored with the webhook binding,
+    // so the descriptor is absent only for a route stored before that default.
+    const { impl } = routeFetch(OK);
+    vi.stubGlobal("fetch", impl);
+
+    const { client, close } = await connect();
+    const { tools } = await client.listTools();
+    const description = tools.find((t) => t.name === TOOL_GET_DEAL)?.description ?? "";
+
+    expect(description).toContain(
+      "A counterparty that set its route without naming a binding is stored with the webhook binding",
+    );
+    expect(description).toContain("a webhook descriptor may be that default and not the counterparty's own choice");
+    expect(description).toContain("as it was before that default existed");
+    // The reveal is snapshotted when the deal seals, so an absent descriptor speaks
+    // for the route as it was then, not as the account reads now.
+    expect(description).toContain("no binding was stored for that route when the deal sealed");
+    expect(description).not.toContain("no binding is stored for that route");
+    // The card guidance is kept.
+    expect(description).toContain("Prefer the card where both appear");
+    // And the old claims are gone.
+    expect(description).not.toContain("present only when the counterparty declared a binding");
+    expect(description).not.toContain("the counterparty declared none");
     await close();
   });
 
