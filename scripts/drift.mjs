@@ -102,6 +102,18 @@ const EXCLUDED = {
     "one is a step a person should take. Revisit if a withdrawal route or an " +
     "adjudication step ever exists.",
 
+  // Listed BEFORE the API publishes it (cogDepot T1017, DELETE /v1/listings/{id}), on
+  // the same reasoning as the entry above: the route ships with cogDepot's next deploy,
+  // and until then this is a stale-entry warning, which clears itself, rather than an
+  // UNCOVERED failure.
+  "DELETE /v1/listings/{id}":
+    "Withdraws the caller's own live listing: the posting fee is NOT refunded and the " +
+    "listing cannot be reinstated (a new post costs a new fee). No tool yet, by decision " +
+    "(cogDepot T1017): a take-down is a destructive step, so a tool for it is added " +
+    "deliberately, with the others this server's plan names as destructive, not by " +
+    "default. The route is refused while a negotiation on the listing is open. A withdraw " +
+    "tool is a follow-up for a later release; when it ships, move this to COVERED.",
+
   "POST /v1/account/reputation/attestation":
     "Mints a 24-hour PASETO attesting the CALLER'S OWN record - a credential, not a fact. " +
     "What a model can act on is already covered: cogdepot_get_reputation reads any handle's " +
