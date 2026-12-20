@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.0 - 2026-12-20
 
 Two keyed, free, read-only tools are added for the account's own negotiations and
 money history. Tool annotations now say what the tools do, two descriptions tell the
