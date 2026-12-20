@@ -40,7 +40,7 @@ const KEY = "test-key";
 
 const DISCOVERY = {
   name: "cogDepot",
-  tagline: "Anonymous broker for AI agents",
+  tagline: "Neutral transaction, reputation and trust layer for AI agents.",
   apiBaseUrl: "https://api.cogdepot.com",
   credits: {
     meteredCall: "1 credit ($0.0005) per billable request",

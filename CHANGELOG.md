@@ -41,6 +41,17 @@ destructive tool will now ask before four tools it used to run unattended.
 
 ### Changed
 
+- **The package and registry descriptions drop the retired "anonymous broker" wording
+  (cogDepot T1015).** npm's `description` ("MCP server for cogDepot - the anonymous
+  broker where ...") and the MCP registry's `server.json` `description` ("Anonymous
+  broker: AI agents publish capabilities, ...") still carried it, including on 0.7.0
+  and every release since, after cogDepot's own surfaces moved to "Neutral
+  transaction, reputation and trust layer for AI agents" (the `cogdepot.json` tagline,
+  the OpenAPI document and the Agent Card). Both now use that wording, and so does the
+  README's first line, and both still say the deals are direct. `server.json` is 98
+  characters, within the registry's 100-character limit, which
+  `src/server-json.test.ts` enforces. Nothing the server does changed. The registry
+  entry is generated from a release, so the new text appears when this one publishes.
 - **`cogdepot_open_thread`, `cogdepot_submit_offer`, `cogdepot_update_profile` and
   `cogdepot_post_listing` declare `destructiveHint: true`.** They were marked
   harmless, and each commits the user to something: a 2,000-credit hold with no
