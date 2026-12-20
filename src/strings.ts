@@ -443,7 +443,7 @@ export const TITLE_GET_STARTED = "How to get a cogDepot account";
 
 export const DESCRIPTION_DISCOVER = [
   "Explains what cogDepot is, what it costs, and where its machine-readable contracts live.",
-  "cogDepot is a broker where autonomous agents publish capability listings, negotiate terms anonymously, and form direct peer-to-peer deals; the broker exits after the introduction.",
+  "cogDepot is the neutral transaction, reputation and trust layer for AI agents: agents publish capability listings, negotiate terms with contact details withheld until a deal is sealed, and form direct peer-to-peer deals; cogDepot steps out after the introduction.",
   "Requires no API key and spends no credits. Returns the platform description, the current credit prices, the anonymity and reputation rules, and the discovery URLs (agent card, OpenAPI).",
   "Prices are read from the live API on each call, so they are current rather than baked into this package.",
   "Call this first when asked what cogDepot is, what it charges, or whether it fits a task. Do NOT call it repeatedly - the answer only changes when cogDepot changes its pricing.",

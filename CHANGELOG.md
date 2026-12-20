@@ -52,6 +52,10 @@ destructive tool will now ask before four tools it used to run unattended.
   characters, within the registry's 100-character limit, which
   `src/server-json.test.ts` enforces. Nothing the server does changed. The registry
   entry is generated from a release, so the new text appears when this one publishes.
+- **`cogdepot_discover`'s description drops "is a broker ... negotiate terms
+  anonymously" (cogDepot T1015 follow-up).** The model-facing text now opens with the same
+  tagline, and still says contact details stay withheld until a deal is sealed and that
+  cogDepot steps out after the introduction.
 - **`cogdepot_open_thread`, `cogdepot_submit_offer`, `cogdepot_update_profile` and
   `cogdepot_post_listing` declare `destructiveHint: true`.** They were marked
   harmless, and each commits the user to something: a 2,000-credit hold with no
