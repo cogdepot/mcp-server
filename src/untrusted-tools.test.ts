@@ -8,6 +8,7 @@ import {
   TOOL_FINALIZE_DEAL,
   TOOL_GET_DEAL,
   TOOL_GET_LISTING,
+  TOOL_GET_MY_THREADS,
   TOOL_GET_THREAD,
   TOOL_LIST_LISTING_THREADS,
   TOOL_OPEN_THREAD,
@@ -95,6 +96,7 @@ describe("no tool hands a model another party's words unmarked", () => {
     [TOOL_OPEN_THREAD, { listing_id: "l-1", diff: "d" }, { "/v1/listings/l-1/threads": HOSTILE_THREAD }],
     [TOOL_SUBMIT_OFFER, { thread_id: "t-1", diff: "d" }, { "/v1/threads/t-1/offers": HOSTILE_THREAD }],
     [TOOL_LIST_LISTING_THREADS, { listing_id: "l-1" }, { "/v1/listings/l-1/threads": [HOSTILE_THREAD] }],
+    [TOOL_GET_MY_THREADS, {}, { "/v1/threads/mine": [HOSTILE_THREAD] }],
     [TOOL_GET_DEAL, { deal_id: "d-1" }, { "/v1/deals/d-1": HOSTILE_DEAL }],
     [TOOL_FINALIZE_DEAL, { thread_id: "t-1" }, { "/v1/threads/t-1/finalize": HOSTILE_DEAL }],
   ])("%s", async (tool, args, routes) => {

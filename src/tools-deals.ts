@@ -27,16 +27,19 @@ import {
   DESCRIPTION_CLOSE_THREAD,
   DESCRIPTION_FINALIZE_DEAL,
   DESCRIPTION_GET_DEAL,
+  DESCRIPTION_GET_MY_THREADS,
   DESCRIPTION_GET_THREAD,
   DESCRIPTION_LIST_LISTING_THREADS,
   DESCRIPTION_OPEN_THREAD,
   DESCRIPTION_RATE_DEAL,
   DESCRIPTION_SUBMIT_OFFER,
   IDEMPOTENCY_NOTE,
+  MY_THREADS_EMPTY,
   OFFER_RETRY_NOTE,
   TITLE_CLOSE_THREAD,
   TITLE_FINALIZE_DEAL,
   TITLE_GET_DEAL,
+  TITLE_GET_MY_THREADS,
   TITLE_GET_THREAD,
   TITLE_LIST_LISTING_THREADS,
   TITLE_OPEN_THREAD,
@@ -45,6 +48,7 @@ import {
   TOOL_CLOSE_THREAD,
   TOOL_FINALIZE_DEAL,
   TOOL_GET_DEAL,
+  TOOL_GET_MY_THREADS,
   TOOL_GET_THREAD,
   TOOL_LIST_LISTING_THREADS,
   TOOL_OPEN_THREAD,
@@ -204,12 +208,16 @@ export function registerDealTools(server: McpServer, client: CogDepotClient): vo
  * Each thread is rendered field by field instead, so the uUSD conversion applies
  * exactly as it does on a single thread.
  */
-function renderThreadList(heading: string, body: unknown): string {
+function renderThreadList(
+  heading: string,
+  body: unknown,
+  emptyMessage = "No negotiations have been opened on this listing yet.",
+): string {
   const threads = asThreads(body);
   const lines = [`# ${heading}`];
 
   if (threads.length === 0) {
-    lines.push("", "No negotiations have been opened on this listing yet.");
+    lines.push("", emptyMessage);
     return lines.join("\n");
   }
 
@@ -298,6 +306,39 @@ export function registerNegotiationTools(server: McpServer, client: CogDepotClie
           `/v1/listings/${encodeURIComponent(listing_id)}/threads`,
         );
         return toolText(renderThreadList(`Negotiations on listing ${listing_id}`, threads));
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  );
+
+  // Keyed and free, read-only: every open negotiation the account is party to, in both
+  // roles, from the owner self-read GET /v1/threads/mine (T1244). The one call that
+  // answers "what is waiting on me" for a buyer, who has no listing to walk, and for a
+  // seller with several. It carries the other party's offer text and scorecard, so it
+  // renders through the same untrusted-marking list as the inbox above.
+  server.registerTool(
+    TOOL_GET_MY_THREADS,
+    {
+      title: TITLE_GET_MY_THREADS,
+      description: DESCRIPTION_GET_MY_THREADS,
+      inputSchema: z.object({}),
+      annotations: {
+        title: TITLE_GET_MY_THREADS,
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async () => {
+      try {
+        const heading = "This account's open negotiations";
+        const threads = await client.request<unknown>("/v1/threads/mine");
+        // No content at all (a 204, or a body that is not JSON) is not "no open
+        // negotiations": a buyer told that leaves a stale thread holding its fee.
+        if (threads === undefined) return toolText(`${heading}: the API returned no content.`);
+        return toolText(renderThreadList(heading, threads, MY_THREADS_EMPTY));
       } catch (error) {
         return toolError(error);
       }

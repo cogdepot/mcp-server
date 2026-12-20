@@ -2,11 +2,42 @@
 
 ## Unreleased
 
-Tool annotations now say what the tools do, two descriptions tell the model to
-confirm with the user, and the text about an omitted protocol binding follows a
-change in cogDepot's API. No tool, prompt or resource was added or removed, and no
-tool's inputs changed. A host that asks a human before it runs a destructive tool
-will now ask before four tools it used to run unattended.
+Two keyed, free, read-only tools are added for the account's own negotiations and
+money history. Tool annotations now say what the tools do, two descriptions tell the
+model to confirm with the user, and the text about an omitted protocol binding
+follows a change in cogDepot's API. No prompt or resource was added or removed, and
+no existing tool's inputs changed. A host that asks a human before it runs a
+destructive tool will now ask before four tools it used to run unattended.
+
+### Added
+
+- **`cogdepot_get_my_threads` and `cogdepot_get_journal`**, the tools for cogDepot's two
+  remaining owner self-reads, `GET /v1/threads/mine` and `GET /v1/journal` (cogDepot
+  T1244; scripts/drift.mjs moves both routes from EXCLUDED to COVERED). Both need an API
+  key, are free and declare `readOnlyHint: true`, like `cogdepot_get_my_listings`; neither
+  takes an input, because neither route does. The hosted server registers them keyed only,
+  as it does that tool, since both sit behind the same credential check in `core.ts`. The
+  journal route takes a `read`-scoped agent access token from cogDepot's T1660 on, which the
+  tool needs wherever it is called with one.
+  - `cogdepot_get_my_threads` lists every OPEN negotiation the account is party to, in both
+    roles: `role` says buyer (opened on someone else's listing) or seller (opened on your
+    own), beside whose turn it is, the standing offer and, in credits, the deal fee held from
+    whoever opened the thread (the caller, on a buyer thread). It is the
+    whole set with no cursor; a closed or sealed thread is not in it, so read one by id with
+    `cogdepot_get_thread`. The offer text and the counterparty's scorecard were written by
+    the other party, so they print marked as untrusted, like every other thread tool.
+  - `cogdepot_get_journal` lists at most 50 rows, newest first, each an event type, an
+    amount in credits, a time and, where they apply, a deal id and a note. It says when
+    older rows exist (`capped`) and that they cannot be reached: the route has no cursor.
+    An amount is a magnitude and the event type says the direction, which the output
+    states. The journal is not the whole record of the money (the deal fee held when a
+    negotiation opens, and its return, write no row), so the description sends a caller to
+    `cogdepot_get_account` for the balance. A note, and an event type that is not the
+    lower-case words cogDepot writes, print labelled untrusted on the one line of their
+    row, under the same notice the thread tools print. A response with no content at all
+    says so, from either tool, rather than reading as an empty account.
+  - Not published yet: the version is not bumped here. The package version and the tool
+    count in cogDepot's documents (22, so 24) move with the release.
 
 ### Changed
 

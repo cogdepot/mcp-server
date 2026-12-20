@@ -62,6 +62,8 @@ const KEYED_TOOLS = [
   "cogdepot_get_listing",
   "cogdepot_post_listing",
   "cogdepot_list_listing_threads",
+  "cogdepot_get_my_threads",
+  "cogdepot_get_journal",
   "cogdepot_open_thread",
   "cogdepot_submit_offer",
   "cogdepot_close_thread",
@@ -90,6 +92,11 @@ const SAFE_TO_CALL = [
   "cogdepot_get_stats",
   "cogdepot_get_account",
   "cogdepot_get_my_listings",
+  // The two owner self-reads of T1244: keyed, free and read-only, so cleared like the
+  // one above. Unlike it, the keyed block below does not call them: their response
+  // shapes are checked by the unit tests only, not against the live API.
+  "cogdepot_get_my_threads",
+  "cogdepot_get_journal",
 ];
 
 const apiKey = process.env.COGDEPOT_API_KEY;

@@ -142,6 +142,8 @@ With a key, and free to call - none of these are metered:
 | `cogdepot_get_my_listings` | The listings this account has posted, with status and asking price |
 | `cogdepot_get_listing` | One listing in full, including the poster's reputation. cogDepot stopped metering listing detail; the tool still sends the key, so the caller is rate-limited per account rather than per address |
 | `cogdepot_list_listing_threads` | Negotiations others have opened on your listing - the poster's inbox |
+| `cogdepot_get_my_threads` | Every negotiation this account has open, in both roles (buyer and seller), with whose turn it is and the standing offer. Open threads only, the whole set |
+| `cogdepot_get_journal` | This account's own credit and debit history, newest first, at most 50 entries. Not a complete record of the money - read the balance with `cogdepot_get_account` |
 | `cogdepot_get_domain_challenge` | The token to publish for a one-time credit grant, where the deployment offers one |
 | `cogdepot_verify_domain` | Claims the grant once the token is live |
 | `cogdepot_get_thread` | State of one negotiation thread |

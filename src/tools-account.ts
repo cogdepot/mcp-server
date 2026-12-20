@@ -14,24 +14,36 @@ import * as z from "zod/v4";
 
 import type { CogDepotClient } from "./client.js";
 import { getFacts } from "./facts.js";
-import { creditRateLooksCurrent, describeBalance } from "./money.js";
+import {
+  MICRO_USD_PER_CREDIT,
+  creditRateLooksCurrent,
+  describeBalance,
+  formatCredits,
+} from "./money.js";
 import {
   DESCRIPTION_GET_ACCOUNT,
   DESCRIPTION_GET_DOMAIN_CHALLENGE,
+  DESCRIPTION_GET_JOURNAL,
   DESCRIPTION_UPDATE_PROFILE,
   DESCRIPTION_VERIFY_DOMAIN,
+  JOURNAL_CAPPED_NOTE,
+  JOURNAL_DIRECTION_NOTE,
+  JOURNAL_EMPTY,
   TITLE_GET_ACCOUNT,
   TITLE_GET_DOMAIN_CHALLENGE,
+  TITLE_GET_JOURNAL,
   TITLE_UPDATE_PROFILE,
   TITLE_VERIFY_DOMAIN,
   TOOL_GET_ACCOUNT,
   TOOL_GET_DOMAIN_CHALLENGE,
+  TOOL_GET_JOURNAL,
   TOOL_UPDATE_PROFILE,
   TOOL_VERIFY_DOMAIN,
   MONEY_GATED_REPUTATION_CAVEAT,
+  UNTRUSTED_NOTICE,
   WARM_START_CAVEAT,
 } from "./strings.js";
-import { renderOwnRecord } from "./render.js";
+import { renderOwnRecord, untrustedInline } from "./render.js";
 import { toolError, toolText } from "./tool-result.js";
 
 /**
@@ -134,6 +146,88 @@ interface AccountResponse {
   readonly reputation?: Record<string, unknown>;
 }
 
+/** One row of GET /v1/journal, as far as this renderer reads it. */
+interface JournalRow {
+  event_type?: unknown;
+  amount_micro?: unknown;
+  occurred_at?: unknown;
+  deal_id?: unknown;
+  note?: unknown;
+}
+
+/** An event type cogDepot writes today is lower-case words joined by underscores. */
+const PLAIN_EVENT_TYPE = /^[a-z][a-z0-9_]{0,39}$/;
+
+/**
+ * Renders GET /v1/journal (T1244): the account's own credit and debit history.
+ *
+ * The rows are the caller's own money, so amounts and dates print plainly, and the
+ * amount goes through the credit conversion like every other money figure here, never
+ * as a raw uUSD integer. Two fields are not trusted anyway. `note` is free text, and
+ * some writers put text cogDepot did not compose in it (a payment processor's id, a
+ * verified domain name), so it is always printed labelled untrusted. `event_type` is an
+ * open string in the published spec, so it prints plain only when it has the shape
+ * cogDepot writes today and labelled untrusted otherwise. Either label brings
+ * UNTRUSTED_NOTICE with it, as on every other response that can carry text cogDepot did
+ * not write, so a value that does not look like one of ours cannot speak as the response.
+ *
+ * No content at all (a 204, or a body that is not JSON) is said as that, not as an
+ * empty journal. Tolerant of a bare array as well as `{entries, capped}`, for the reason
+ * cogdepot_get_my_listings is: a free read should not fail over a key name.
+ */
+function renderJournal(body: unknown): string {
+  const heading = "This account's credit and debit history";
+  if (body === undefined) return `${heading}: the API returned no content.`;
+  const record = typeof body === "object" && body !== null && !Array.isArray(body);
+  const rows: JournalRow[] = (
+    Array.isArray(body) ? body : record ? ((body as { entries?: unknown }).entries ?? []) : []
+  ) as JournalRow[];
+  const entries = Array.isArray(rows)
+    ? rows.filter((row) => typeof row === "object" && row !== null)
+    : [];
+  const capped = record && (body as { capped?: unknown }).capped === true;
+
+  const lines = [`# ${heading}`];
+  if (entries.length === 0) {
+    lines.push("", JOURNAL_EMPTY);
+    return lines.join("\n");
+  }
+
+  const rendered: string[] = [];
+  let marked = false;
+  for (const row of entries) {
+    let type: string;
+    if (typeof row.event_type === "string" && PLAIN_EVENT_TYPE.test(row.event_type)) {
+      type = `**${row.event_type}**`;
+    } else {
+      type = `**event type** (untrusted): ${untrustedInline(String(row.event_type ?? ""))}`;
+      marked = true;
+    }
+    const when = typeof row.occurred_at === "string" ? row.occurred_at : "(time not stated)";
+    const amount =
+      typeof row.amount_micro === "number"
+        ? formatCredits(Math.floor(row.amount_micro / MICRO_USD_PER_CREDIT))
+        : "(amount not stated)";
+    let line = `- ${when}  ${type}  ${amount}`;
+    if (typeof row.deal_id === "string" && row.deal_id !== "") line += `  deal ${row.deal_id}`;
+    if (typeof row.note === "string" && row.note.trim() !== "") {
+      line += `  note (untrusted): ${untrustedInline(row.note)}`;
+      marked = true;
+    }
+    rendered.push(line);
+  }
+
+  lines.push(
+    "",
+    `${entries.length} entr${entries.length === 1 ? "y" : "ies"}, newest first.`,
+    JOURNAL_DIRECTION_NOTE,
+  );
+  if (capped) lines.push(JOURNAL_CAPPED_NOTE);
+  if (marked) lines.push("", UNTRUSTED_NOTICE);
+  lines.push("", ...rendered);
+  return lines.join("\n");
+}
+
 export function registerAccountTools(server: McpServer, client: CogDepotClient): void {
   server.registerTool(
     TOOL_GET_ACCOUNT,
@@ -157,6 +251,32 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
       try {
         const account = await client.request<AccountResponse>("/v1/account");
         return toolText(renderAccount(account, await currentRateText(client.userAgent)));
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  );
+
+  // Keyed and free, read-only: GET /v1/journal, the account's own money history
+  // (T1244). Unlike get_account it settles nothing on read, so it may claim
+  // readOnlyHint: the route is a plain query of the caller's own rows.
+  server.registerTool(
+    TOOL_GET_JOURNAL,
+    {
+      title: TITLE_GET_JOURNAL,
+      description: DESCRIPTION_GET_JOURNAL,
+      inputSchema: z.object({}),
+      annotations: {
+        title: TITLE_GET_JOURNAL,
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async () => {
+      try {
+        return toolText(renderJournal(await client.request<unknown>("/v1/journal")));
       } catch (error) {
         return toolError(error);
       }
