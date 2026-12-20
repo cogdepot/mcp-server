@@ -60,8 +60,8 @@ destructive tool will now ask before four tools it used to run unattended.
   `cogdepot_post_listing` declare `destructiveHint: true`.** They were marked
   harmless, and each commits the user to something: a 2,000-credit hold with no
   expiry, a price the poster can accept at once, the contact details and deal
-  route released to counterparties when a deal seals (a write replaces the whole
-  route declaration), and a listing published under the user's identity for 201
+  route released to counterparties when a deal seals (a write replaces the route
+  and clears an omitted card URL), and a listing published under the user's identity for 201
   credits. None of them claims `readOnlyHint: true`. The server itself asks
   nothing of the user: the tools make no elicitation call, so the prompt is the
   host's to show, and a host that does not act on annotations is unchanged.
@@ -76,20 +76,24 @@ destructive tool will now ask before four tools it used to run unattended.
   when a deal seals. `cogdepot_open_thread` and `cogdepot_post_listing` already
   said the same of themselves.
 - **The text about an omitted `route_protocol_binding` is corrected.** cogDepot's
-  API now stores the webhook binding, `https://cogdepot.com/bindings/webhook-v1`,
-  for a route that is set without one (decided 2026-12-19). An explicit binding is
-  kept as sent, and an agent card URL that is not passed is still cleared. The
+  API now keeps the binding an account already has stored when a route is set
+  without one, and stores the webhook binding,
+  `https://cogdepot.com/bindings/webhook-v1`, only when none is stored (decided
+  2026-12-19 and 2026-12-20). An explicit binding is kept as sent and wins over
+  the stored one, and an agent card URL that is not passed is still cleared. The
   tool said the opposite: that omitting the binding left the counterparty with no
-  interface descriptor and cleared any binding set earlier. Because a route write
-  replaces the whole declaration, omitting the binding on a later update now
-  REPLACES an earlier JSONRPC or HTTP+JSON declaration with the webhook binding,
-  so an operator who declared one passes it again on every update. The argument
+  interface descriptor and cleared any binding set earlier. An earlier wording of
+  this text, never released, said an omitted binding REPLACED an earlier JSONRPC or
+  HTTP+JSON declaration with the webhook binding; that is not what the API does. The
+  stored binding is kept even when the route moves to another URL, so an operator
+  whose new endpoint speaks another protocol passes the binding. The argument
   description and the tool description say this, and the result of
   `cogdepot_update_profile` now says which of the two fields was omitted and what
-  that did: the binding is stored as the webhook binding, the card is cleared.
+  that did: the binding is kept (or stored as the webhook binding if none was
+  stored), the card is cleared.
   `cogdepot_get_deal` no longer says a descriptor is present only when the
-  counterparty declared a binding: a webhook descriptor may be that default and not
-  the counterparty's own choice, and a descriptor is absent only when no binding was
+  counterparty declared a binding: a webhook descriptor may be that default, stored
+  for a counterparty that had no binding, and not the counterparty's own choice, and a descriptor is absent only when no binding was
   stored for that route when the deal sealed, as with a route stored before the
   default existed. The text describes the API's new behaviour, so it is
   accurate only against an API that has it.

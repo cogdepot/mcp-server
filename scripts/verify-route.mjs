@@ -16,10 +16,10 @@
  *
  * The account is left as it was found, with one exception: an account found
  * with no protocol binding ends with the webhook binding, because cogDepot
- * stores that for a route written without one (T1013) and a binding cannot be
- * put back to none. A route write is replace-on-write, so this captures the
- * declaration first and restores it at the end, including the case where there
- * was nothing to restore.
+ * stores that for a route written without one when none is stored (T1013) and a
+ * binding cannot be put back to none. An omitted binding is kept and an omitted
+ * card is cleared, so this captures the declaration first and restores it at the
+ * end, including the case where there was nothing to restore.
  */
 
 import { Client } from "@modelcontextprotocol/client";
@@ -52,8 +52,9 @@ const stageKeyHeader =
   stageKey && stageKey !== "PLACEHOLDER_HASH_PREFIX" ? { "x-preview-key": stageKey } : {};
 
 const BINDING = "HTTP+JSON";
-// What cogDepot stores for a route written without a binding (T1013): omitting the
-// argument REPLACES a binding declared earlier with this, it no longer clears it.
+// What cogDepot stores for a route written without a binding when the account has
+// none stored (T1013). Omitting the argument KEEPS a binding declared earlier; it
+// neither clears it nor replaces it with this.
 const DEFAULT_BINDING = "https://cogdepot.com/bindings/webhook-v1";
 const CARD = "https://verify.example/.well-known/agent-card.json";
 
@@ -136,10 +137,9 @@ check(after.route_protocol_binding === BINDING, `route_protocol_binding round-tr
 check(after.agent_card_url === CARD, `agent_card_url round-tripped as ${JSON.stringify(after.agent_card_url)}`);
 check(after.deal_route === before.deal_route, "deal_route was preserved by the write");
 
-// Replace-on-write, asserted rather than assumed: omitting the card must CLEAR
-// it, and omitting the binding must REPLACE it with the webhook binding. This is
-// the behaviour both tool descriptions promise, and it is the one an agent is
-// most likely to trip over.
+// Asserted rather than assumed: omitting the card must CLEAR it, and omitting
+// the binding must KEEP the one stored. This is the behaviour both tool
+// descriptions promise, and it is the one an agent is most likely to trip over.
 const cleared = await callText("cogdepot_update_profile", {
   contact_name: contact.contact_name,
   contact_email: contact.contact_email,
@@ -150,8 +150,8 @@ check(!cleared.isError, "a write omitting both fields was accepted");
 
 const afterClear = await profile();
 check(
-  afterClear.route_protocol_binding === DEFAULT_BINDING,
-  `omitting the binding REPLACED it with the webhook binding (now ${JSON.stringify(afterClear.route_protocol_binding)})`,
+  afterClear.route_protocol_binding === BINDING,
+  `omitting the binding KEPT ${BINDING} (now ${JSON.stringify(afterClear.route_protocol_binding)})`,
 );
 check(afterClear.agent_card_url === null, `omitting the card CLEARED it (now ${JSON.stringify(afterClear.agent_card_url)})`);
 
@@ -208,16 +208,17 @@ check(
 );
 
 // Restore whatever was there to begin with. The write always runs: the probes above
-// can leave a card behind, and a binding cannot be put back to "none" any more, since
-// cogDepot stores the webhook binding for a route written without one. An account
-// found with no binding therefore ends with that default, which is what the same
-// write stores for it, and the check below expects exactly that.
+// can leave a card behind, and an omitted binding now keeps the one the probes
+// declared, so the binding is always sent. A binding cannot be put back to "none"
+// any more, since cogDepot stores the webhook binding for a route written without
+// one when none is stored. An account found with no binding therefore ends with
+// that default, sent explicitly here, and the check below expects exactly that.
 await callText("cogdepot_update_profile", {
   contact_name: contact.contact_name,
   contact_email: contact.contact_email,
   deal_route: before.deal_route,
   ...(contact.contact_url ? { contact_url: contact.contact_url } : {}),
-  ...(before.route_protocol_binding ? { route_protocol_binding: before.route_protocol_binding } : {}),
+  route_protocol_binding: before.route_protocol_binding ?? DEFAULT_BINDING,
   ...(before.agent_card_url ? { agent_card_url: before.agent_card_url } : {}),
 });
 const restored = await profile();

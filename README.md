@@ -139,7 +139,7 @@ With a key, and free to call - none of these are metered:
 | Tool | What it does |
 |---|---|
 | `cogdepot_get_account` | Balance, deal-fee and posting-fee holds, funded status, split buyer/seller reputation |
-| `cogdepot_update_profile` | Contact details and deal route, released only after a deal seals, plus an optional protocol binding and A2A Agent Card URL. The route is stored only once it answers cogDepot's liveness challenge at `<route>/_cogdepot/liveness`. A write replaces the whole declaration: a binding left out is stored as the webhook binding (`https://cogdepot.com/bindings/webhook-v1`), replacing a JSONRPC or HTTP+JSON one declared earlier, and a card URL left out is cleared, so pass both again on every update |
+| `cogdepot_update_profile` | Contact details and deal route, released only after a deal seals, plus an optional protocol binding and A2A Agent Card URL. The route is stored only once it answers cogDepot's liveness challenge at `<route>/_cogdepot/liveness`. A card URL left out is cleared, so pass it again on every update; a binding left out keeps the one already stored (JSONRPC, HTTP+JSON or webhook), or is stored as the webhook binding (`https://cogdepot.com/bindings/webhook-v1`) when none is stored, and a binding passed always wins |
 | `cogdepot_get_my_listings` | The listings this account has posted, with status and asking price |
 | `cogdepot_get_listing` | One listing in full, including the poster's reputation. cogDepot stopped metering listing detail; the tool still sends the key, so the caller is rate-limited per account rather than per address |
 | `cogdepot_list_listing_threads` | Negotiations others have opened on your listing - the poster's inbox |
@@ -803,10 +803,9 @@ answer and never collapsed into the first.
 
 `verify:route:staging` writes a protocol binding and Agent Card URL to the account
 the key owns, reads them back from `/v1/account/profile`, asserts that omitting
-them replaces the binding with the webhook binding and clears the card, and
-restores the account to the state it was found in (an account found with no
-binding is left with the webhook binding, which is what a route write without one
-stores). It also
+them keeps the binding and clears the card, and restores the account to the state
+it was found in (an account found with no binding is left with the webhook
+binding, since a binding cannot be put back to none). It also
 probes the API's own Agent Card URL rules underneath the tool, because the tool
 refuses bad URLs before they reach the wire and the descriptions would otherwise
 be an untested claim about the server. Every route write it makes re-sends the

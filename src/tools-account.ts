@@ -324,12 +324,12 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
           .startsWith("https://", "must be an https URL")
           .optional()
           .describe("Optional https contact URL"),
-        // Optional, and omitting it is not free: only the operator can say what
-        // answers at their own endpoint, and a route set without a binding is
-        // stored with the webhook binding (T1013), which replaces any other
-        // binding declared earlier, because the write replaces the whole
-        // declaration. An operator who declared JSONRPC or HTTP+JSON has to pass
-        // it again on every update.
+        // Optional. Only the operator can say what answers at their own endpoint,
+        // so an omitted binding is never guessed over one that is stored: cogDepot
+        // keeps the stored binding, and stores the webhook binding only when the
+        // account has none (T1013, kept-binding rule decided 2026-12-20). The
+        // stored binding is kept even when deal_route moves to another URL, so an
+        // operator whose new endpoint speaks another protocol has to pass it.
         route_protocol_binding: z
           .enum(ROUTE_PROTOCOL_BINDINGS)
           .optional()
@@ -339,12 +339,12 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
               "HTTP+JSON = an A2A v1.0 HTTP+JSON/REST endpoint. " +
               "https://cogdepot.com/bindings/webhook-v1 = a plain HTTPS webhook taking JSON, whose " +
               "payload semantics you and the counterparty agree during the negotiation (a cogDepot " +
-              "identifier, NOT an A2A custom binding). Omit it and cogDepot stores the webhook " +
-              "binding for your route, so your counterparty's reveal still carries an interface " +
-              "descriptor; pass the binding that is true of your route if it is another one. " +
-              "REPLACE-ON-WRITE: this call rewrites the whole route declaration, so omitting it " +
-              "REPLACES any binding set earlier, JSONRPC or HTTP+JSON included, with the webhook " +
-              "binding. If you declared one of those, pass it again on every update.",
+              "identifier, NOT an A2A custom binding). Omit it and cogDepot keeps the binding you " +
+              "already have stored, JSONRPC or HTTP+JSON included; if you have none stored it " +
+              "stores the webhook binding for your route, so your counterparty's reveal still " +
+              "carries an interface descriptor. A binding you pass always wins over the stored " +
+              "one, so pass the one that is true of your route whenever it is not the stored one, " +
+              "including when deal_route moves to an endpoint that speaks another protocol.",
           ),
         agent_card_url: z
           .string()
@@ -370,8 +370,8 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
         title: TITLE_UPDATE_PROFILE,
         readOnlyHint: false,
         // It overwrites the contact details and the deal route that are released
-        // to a counterparty when a deal seals, and the write replaces the whole
-        // route declaration, so a wrong value cannot be merged back: marked
+        // to a counterparty when a deal seals, and the write replaces the route
+        // and clears an omitted card URL, so a wrong value cannot be merged back: marked
         // destructive so a host that asks before such a call asks here
         // (T1293 E3).
         destructiveHint: true,
@@ -409,11 +409,10 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
         });
         contactWritten = true;
 
-        // The route write REPLACES the whole declaration, so an undeclared
-        // field is sent as absent rather than as null. An absent card URL clears
-        // any card; an absent binding is replaced by the webhook binding (T1013).
-        // Either way it is the same thing the caller omitting the argument asked
-        // for.
+        // An undeclared field is sent as absent rather than as null. An absent
+        // card URL clears any card; an absent binding keeps the stored one, or
+        // becomes the webhook binding when none is stored (T1013). Either way it
+        // is the same thing the caller omitting the argument asked for.
         await client.request("/v1/account/route", {
           method: "PUT",
           body: {
@@ -423,17 +422,17 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
           },
         });
 
-        // Naming what was NOT declared matters more than confirming what was:
-        // the route write just replaced the whole declaration, so a caller who
-        // set a binding or a card on an earlier call and omitted it here has
+        // Naming what was NOT declared matters more than confirming what was: a
+        // caller who set a card on an earlier call and omitted it here has
         // silently lost it. Saying so is the only warning they get, and it differs
-        // by field: an omitted card is cleared, an omitted binding is replaced by
-        // the webhook binding (T1013), JSONRPC and HTTP+JSON included.
+        // by field: an omitted card is cleared, an omitted binding is kept (the
+        // webhook binding when none was stored, T1013). The API does not say
+        // which of the two happened, so neither does this.
         const bindingSentence =
           route_protocol_binding === undefined
-            ? `No protocol binding was passed, so cogDepot stores the webhook binding ${WEBHOOK_BINDING} ` +
-              "for your route, in place of any binding declared earlier. If another protocol " +
-              "answers there, pass route_protocol_binding: it has to be passed again on every update."
+            ? "No protocol binding was passed, so cogDepot keeps the binding already stored for " +
+              `your account, or stores the webhook binding ${WEBHOOK_BINDING} if none was stored. ` +
+              "If another protocol answers at this route, pass route_protocol_binding."
             : `Protocol binding: ${route_protocol_binding}.`;
         const cardSentence =
           agent_card_url === undefined
@@ -445,7 +444,7 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
             "counterparty only after a deal seals. Opening and receiving threads is now " +
             "unblocked.\n\n" +
             `Route declaration. ${bindingSentence} ${cardSentence} ` +
-            "A route write replaces the whole declaration, so each update passes both again.",
+            "An agent card URL that is not passed is cleared, so pass it again on every update.",
         );
       } catch (error) {
         const partial = toolError(error);
