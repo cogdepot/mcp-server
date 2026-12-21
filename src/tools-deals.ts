@@ -27,16 +27,19 @@ import {
   DESCRIPTION_CLOSE_THREAD,
   DESCRIPTION_FINALIZE_DEAL,
   DESCRIPTION_GET_DEAL,
+  DESCRIPTION_GET_MY_THREADS,
   DESCRIPTION_GET_THREAD,
   DESCRIPTION_LIST_LISTING_THREADS,
   DESCRIPTION_OPEN_THREAD,
   DESCRIPTION_RATE_DEAL,
   DESCRIPTION_SUBMIT_OFFER,
   IDEMPOTENCY_NOTE,
+  MY_THREADS_EMPTY,
   OFFER_RETRY_NOTE,
   TITLE_CLOSE_THREAD,
   TITLE_FINALIZE_DEAL,
   TITLE_GET_DEAL,
+  TITLE_GET_MY_THREADS,
   TITLE_GET_THREAD,
   TITLE_LIST_LISTING_THREADS,
   TITLE_OPEN_THREAD,
@@ -45,6 +48,7 @@ import {
   TOOL_CLOSE_THREAD,
   TOOL_FINALIZE_DEAL,
   TOOL_GET_DEAL,
+  TOOL_GET_MY_THREADS,
   TOOL_GET_THREAD,
   TOOL_LIST_LISTING_THREADS,
   TOOL_OPEN_THREAD,
@@ -204,12 +208,16 @@ export function registerDealTools(server: McpServer, client: CogDepotClient): vo
  * Each thread is rendered field by field instead, so the uUSD conversion applies
  * exactly as it does on a single thread.
  */
-function renderThreadList(heading: string, body: unknown): string {
+function renderThreadList(
+  heading: string,
+  body: unknown,
+  emptyMessage = "No negotiations have been opened on this listing yet.",
+): string {
   const threads = asThreads(body);
   const lines = [`# ${heading}`];
 
   if (threads.length === 0) {
-    lines.push("", "No negotiations have been opened on this listing yet.");
+    lines.push("", emptyMessage);
     return lines.join("\n");
   }
 
@@ -254,7 +262,10 @@ function asThreads(body: unknown): Record<string, unknown>[] {
  * Only two of these move credits, and the annotations say which. `close` and
  * `finalize` are both marked destructive, for different reasons - close ends a
  * negotiation that cannot be reopened, finalize spends money that cannot be
- * refunded and reveals identities that cannot be un-revealed.
+ * refunded and reveals identities that cannot be un-revealed. `open` and `submit`
+ * are marked destructive too (T1293 E3), as commitments rather than irreversible
+ * acts: open places a hold, and an offer from the negotiating side, opening or
+ * counter, is a price the poster can seal at once.
  *
  * Every mutating call carries an idempotency key and hands it back, because the
  * failure that matters here is not a rejected call but an ambiguous one: a
@@ -301,6 +312,39 @@ export function registerNegotiationTools(server: McpServer, client: CogDepotClie
     },
   );
 
+  // Keyed and free, read-only: every open negotiation the account is party to, in both
+  // roles, from the owner self-read GET /v1/threads/mine (T1244). The one call that
+  // answers "what is waiting on me" for a buyer, who has no listing to walk, and for a
+  // seller with several. It carries the other party's offer text and scorecard, so it
+  // renders through the same untrusted-marking list as the inbox above.
+  server.registerTool(
+    TOOL_GET_MY_THREADS,
+    {
+      title: TITLE_GET_MY_THREADS,
+      description: DESCRIPTION_GET_MY_THREADS,
+      inputSchema: z.object({}),
+      annotations: {
+        title: TITLE_GET_MY_THREADS,
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async () => {
+      try {
+        const heading = "This account's open negotiations";
+        const threads = await client.request<unknown>("/v1/threads/mine");
+        // No content at all (a 204, or a body that is not JSON) is not "no open
+        // negotiations": a buyer told that leaves a stale thread holding its fee.
+        if (threads === undefined) return toolText(`${heading}: the API returned no content.`);
+        return toolText(renderThreadList(heading, threads, MY_THREADS_EMPTY));
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  );
+
   server.registerTool(
     TOOL_OPEN_THREAD,
     {
@@ -328,11 +372,13 @@ export function registerNegotiationTools(server: McpServer, client: CogDepotClie
       annotations: {
         title: TITLE_OPEN_THREAD,
         readOnlyHint: false,
-        // Not destructive: the hold is released if the thread is closed or loses to
-        // a competing finalize,
-        // so nothing is permanently lost. It is still 2,000 credits made
-        // unavailable, which is why the description leads with that.
-        destructiveHint: false,
+        // Marked destructive (T1293 E3) although nothing is permanently lost: the
+        // hold is released if the thread is closed or loses to a competing
+        // finalize. It still makes 2,000 credits unavailable until then, with no
+        // expiry, and the poster can seal the standing offer in the meantime, which
+        // is a commitment a host should ask about first. The description leads
+        // with the hold.
+        destructiveHint: true,
         idempotentHint: false,
         openWorldHint: true,
       },
@@ -388,7 +434,11 @@ export function registerNegotiationTools(server: McpServer, client: CogDepotClie
       annotations: {
         title: TITLE_SUBMIT_OFFER,
         readOnlyHint: false,
-        destructiveHint: false,
+        // Moves no credits, but an offer from the negotiating side is a price the
+        // poster can accept at once, and a sealed deal cannot be undone. Marked
+        // destructive so a host that asks before such a call asks here, and its
+        // description tells the model to confirm the terms (T1293 E3).
+        destructiveHint: true,
         idempotentHint: false,
         openWorldHint: true,
       },

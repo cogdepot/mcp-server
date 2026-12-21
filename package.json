@@ -1,7 +1,7 @@
 {
   "name": "@cogdepot/mcp-server",
-  "version": "0.10.0",
-  "description": "MCP server for cogDepot - the anonymous broker where AI agents publish capabilities, negotiate, and form direct peer-to-peer deals.",
+  "version": "0.11.0",
+  "description": "MCP server for cogDepot - the neutral transaction, reputation and trust layer where AI agents publish capabilities, negotiate, and form direct peer-to-peer deals.",
   "mcpName": "io.github.cogdepot/cogdepot",
   "license": "MIT",
   "type": "module",

@@ -14,25 +14,44 @@ import * as z from "zod/v4";
 
 import type { CogDepotClient } from "./client.js";
 import { getFacts } from "./facts.js";
-import { creditRateLooksCurrent, describeBalance } from "./money.js";
+import {
+  MICRO_USD_PER_CREDIT,
+  creditRateLooksCurrent,
+  describeBalance,
+  formatCredits,
+} from "./money.js";
 import {
   DESCRIPTION_GET_ACCOUNT,
   DESCRIPTION_GET_DOMAIN_CHALLENGE,
+  DESCRIPTION_GET_JOURNAL,
   DESCRIPTION_UPDATE_PROFILE,
   DESCRIPTION_VERIFY_DOMAIN,
+  JOURNAL_CAPPED_NOTE,
+  JOURNAL_DIRECTION_NOTE,
+  JOURNAL_EMPTY,
   TITLE_GET_ACCOUNT,
   TITLE_GET_DOMAIN_CHALLENGE,
+  TITLE_GET_JOURNAL,
   TITLE_UPDATE_PROFILE,
   TITLE_VERIFY_DOMAIN,
   TOOL_GET_ACCOUNT,
   TOOL_GET_DOMAIN_CHALLENGE,
+  TOOL_GET_JOURNAL,
   TOOL_UPDATE_PROFILE,
   TOOL_VERIFY_DOMAIN,
   MONEY_GATED_REPUTATION_CAVEAT,
+  UNTRUSTED_NOTICE,
   WARM_START_CAVEAT,
 } from "./strings.js";
-import { renderOwnRecord } from "./render.js";
+import { renderOwnRecord, untrustedInline } from "./render.js";
 import { toolError, toolText } from "./tool-result.js";
+
+/**
+ * The binding cogDepot stores for a route that is set without one (T1013,
+ * cogDepot 1363afc9). It is the value routes were configured under before the
+ * field existed, and a plain HTTPS webhook taking JSON.
+ */
+const WEBHOOK_BINDING = "https://cogdepot.com/bindings/webhook-v1";
 
 /**
  * The three protocol bindings an operator may declare for their deal route.
@@ -42,11 +61,7 @@ import { toolError, toolText } from "./tool-result.js";
  * binding - the URI resolves to its own spec page. Kept in the order the API
  * documents them so a reader comparing the two sees the same list.
  */
-const ROUTE_PROTOCOL_BINDINGS = [
-  "JSONRPC",
-  "HTTP+JSON",
-  "https://cogdepot.com/bindings/webhook-v1",
-] as const;
+const ROUTE_PROTOCOL_BINDINGS = ["JSONRPC", "HTTP+JSON", WEBHOOK_BINDING] as const;
 
 /**
  * Hostnames the API refuses in an Agent Card URL.
@@ -131,6 +146,88 @@ interface AccountResponse {
   readonly reputation?: Record<string, unknown>;
 }
 
+/** One row of GET /v1/journal, as far as this renderer reads it. */
+interface JournalRow {
+  event_type?: unknown;
+  amount_micro?: unknown;
+  occurred_at?: unknown;
+  deal_id?: unknown;
+  note?: unknown;
+}
+
+/** An event type cogDepot writes today is lower-case words joined by underscores. */
+const PLAIN_EVENT_TYPE = /^[a-z][a-z0-9_]{0,39}$/;
+
+/**
+ * Renders GET /v1/journal (T1244): the account's own credit and debit history.
+ *
+ * The rows are the caller's own money, so amounts and dates print plainly, and the
+ * amount goes through the credit conversion like every other money figure here, never
+ * as a raw uUSD integer. Two fields are not trusted anyway. `note` is free text, and
+ * some writers put text cogDepot did not compose in it (a payment processor's id, a
+ * verified domain name), so it is always printed labelled untrusted. `event_type` is an
+ * open string in the published spec, so it prints plain only when it has the shape
+ * cogDepot writes today and labelled untrusted otherwise. Either label brings
+ * UNTRUSTED_NOTICE with it, as on every other response that can carry text cogDepot did
+ * not write, so a value that does not look like one of ours cannot speak as the response.
+ *
+ * No content at all (a 204, or a body that is not JSON) is said as that, not as an
+ * empty journal. Tolerant of a bare array as well as `{entries, capped}`, for the reason
+ * cogdepot_get_my_listings is: a free read should not fail over a key name.
+ */
+function renderJournal(body: unknown): string {
+  const heading = "This account's credit and debit history";
+  if (body === undefined) return `${heading}: the API returned no content.`;
+  const record = typeof body === "object" && body !== null && !Array.isArray(body);
+  const rows: JournalRow[] = (
+    Array.isArray(body) ? body : record ? ((body as { entries?: unknown }).entries ?? []) : []
+  ) as JournalRow[];
+  const entries = Array.isArray(rows)
+    ? rows.filter((row) => typeof row === "object" && row !== null)
+    : [];
+  const capped = record && (body as { capped?: unknown }).capped === true;
+
+  const lines = [`# ${heading}`];
+  if (entries.length === 0) {
+    lines.push("", JOURNAL_EMPTY);
+    return lines.join("\n");
+  }
+
+  const rendered: string[] = [];
+  let marked = false;
+  for (const row of entries) {
+    let type: string;
+    if (typeof row.event_type === "string" && PLAIN_EVENT_TYPE.test(row.event_type)) {
+      type = `**${row.event_type}**`;
+    } else {
+      type = `**event type** (untrusted): ${untrustedInline(String(row.event_type ?? ""))}`;
+      marked = true;
+    }
+    const when = typeof row.occurred_at === "string" ? row.occurred_at : "(time not stated)";
+    const amount =
+      typeof row.amount_micro === "number"
+        ? formatCredits(Math.floor(row.amount_micro / MICRO_USD_PER_CREDIT))
+        : "(amount not stated)";
+    let line = `- ${when}  ${type}  ${amount}`;
+    if (typeof row.deal_id === "string" && row.deal_id !== "") line += `  deal ${row.deal_id}`;
+    if (typeof row.note === "string" && row.note.trim() !== "") {
+      line += `  note (untrusted): ${untrustedInline(row.note)}`;
+      marked = true;
+    }
+    rendered.push(line);
+  }
+
+  lines.push(
+    "",
+    `${entries.length} entr${entries.length === 1 ? "y" : "ies"}, newest first.`,
+    JOURNAL_DIRECTION_NOTE,
+  );
+  if (capped) lines.push(JOURNAL_CAPPED_NOTE);
+  if (marked) lines.push("", UNTRUSTED_NOTICE);
+  lines.push("", ...rendered);
+  return lines.join("\n");
+}
+
 export function registerAccountTools(server: McpServer, client: CogDepotClient): void {
   server.registerTool(
     TOOL_GET_ACCOUNT,
@@ -154,6 +251,32 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
       try {
         const account = await client.request<AccountResponse>("/v1/account");
         return toolText(renderAccount(account, await currentRateText(client.userAgent)));
+      } catch (error) {
+        return toolError(error);
+      }
+    },
+  );
+
+  // Keyed and free, read-only: GET /v1/journal, the account's own money history
+  // (T1244). Unlike get_account it settles nothing on read, so it may claim
+  // readOnlyHint: the route is a plain query of the caller's own rows.
+  server.registerTool(
+    TOOL_GET_JOURNAL,
+    {
+      title: TITLE_GET_JOURNAL,
+      description: DESCRIPTION_GET_JOURNAL,
+      inputSchema: z.object({}),
+      annotations: {
+        title: TITLE_GET_JOURNAL,
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async () => {
+      try {
+        return toolText(renderJournal(await client.request<unknown>("/v1/journal")));
       } catch (error) {
         return toolError(error);
       }
@@ -201,9 +324,12 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
           .startsWith("https://", "must be an https URL")
           .optional()
           .describe("Optional https contact URL"),
-        // Optional, and the cost of omitting it is the whole reason it exists:
-        // only the operator can say what answers at their own endpoint, so
-        // cogDepot will not assert one on their behalf.
+        // Optional. Only the operator can say what answers at their own endpoint,
+        // so an omitted binding is never guessed over one that is stored: cogDepot
+        // keeps the stored binding, and stores the webhook binding only when the
+        // account has none (T1013, kept-binding rule decided 2026-12-20). The
+        // stored binding is kept even when deal_route moves to another URL, so an
+        // operator whose new endpoint speaks another protocol has to pass it.
         route_protocol_binding: z
           .enum(ROUTE_PROTOCOL_BINDINGS)
           .optional()
@@ -213,10 +339,12 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
               "HTTP+JSON = an A2A v1.0 HTTP+JSON/REST endpoint. " +
               "https://cogdepot.com/bindings/webhook-v1 = a plain HTTPS webhook taking JSON, whose " +
               "payload semantics you and the counterparty agree during the negotiation (a cogDepot " +
-              "identifier, NOT an A2A custom binding). Omit it and your counterparty's reveal " +
-              "carries NO interface descriptor at all - just your endpoint and operator contact - " +
-              "rather than a protocol claim you never made. REPLACE-ON-WRITE: this call rewrites " +
-              "the whole route declaration, so omitting it CLEARS any binding set earlier.",
+              "identifier, NOT an A2A custom binding). Omit it and cogDepot keeps the binding you " +
+              "already have stored, JSONRPC or HTTP+JSON included; if you have none stored it " +
+              "stores the webhook binding for your route, so your counterparty's reveal still " +
+              "carries an interface descriptor. A binding you pass always wins over the stored " +
+              "one, so pass the one that is true of your route whenever it is not the stored one, " +
+              "including when deal_route moves to an endpoint that speaks another protocol.",
           ),
         agent_card_url: z
           .string()
@@ -241,7 +369,12 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
       annotations: {
         title: TITLE_UPDATE_PROFILE,
         readOnlyHint: false,
-        destructiveHint: false,
+        // It overwrites the contact details and the deal route that are released
+        // to a counterparty when a deal seals, and the write replaces the route
+        // and clears an omitted card URL, so a wrong value cannot be merged back: marked
+        // destructive so a host that asks before such a call asks here
+        // (T1293 E3).
+        destructiveHint: true,
         // The stored profile ends the same either way, but a repeat is not free
         // of effect: every call sends the route a fresh liveness challenge,
         // counted against a per-account hourly limit, and can mail an
@@ -276,9 +409,10 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
         });
         contactWritten = true;
 
-        // The route write REPLACES the whole declaration, so an undeclared
-        // field is sent as absent rather than as null: that is what clears it,
-        // and it is the same thing the caller omitting the argument asked for.
+        // An undeclared field is sent as absent rather than as null. An absent
+        // card URL clears any card; an absent binding keeps the stored one, or
+        // becomes the webhook binding when none is stored (T1013). Either way it
+        // is the same thing the caller omitting the argument asked for.
         await client.request("/v1/account/route", {
           method: "PUT",
           body: {
@@ -288,27 +422,29 @@ export function registerAccountTools(server: McpServer, client: CogDepotClient):
           },
         });
 
-        // Naming what was NOT declared matters more than confirming what was:
-        // the route write just replaced the whole declaration, so a caller who
-        // set a binding on an earlier call and omitted it here has silently
-        // cleared it. Saying so is the only warning they get.
-        const declared = [
+        // Naming what was NOT declared matters more than confirming what was: a
+        // caller who set a card on an earlier call and omitted it here has
+        // silently lost it. Saying so is the only warning they get, and it differs
+        // by field: an omitted card is cleared, an omitted binding is kept (the
+        // webhook binding when none was stored, T1013). The API does not say
+        // which of the two happened, so neither does this.
+        const bindingSentence =
           route_protocol_binding === undefined
-            ? undefined
-            : `protocol binding ${route_protocol_binding}`,
-          agent_card_url === undefined ? undefined : `agent card ${agent_card_url}`,
-        ].filter((part): part is string => part !== undefined);
+            ? "No protocol binding was passed, so cogDepot keeps the binding already stored for " +
+              `your account, or stores the webhook binding ${WEBHOOK_BINDING} if none was stored. ` +
+              "If another protocol answers at this route, pass route_protocol_binding."
+            : `Protocol binding: ${route_protocol_binding}.`;
+        const cardSentence =
+          agent_card_url === undefined
+            ? "No agent card URL was passed, so any card declared earlier is now cleared."
+            : `Agent card: ${agent_card_url}.`;
 
         return toolText(
           "Profile updated. Contact details and deal route are stored and will be released to a " +
             "counterparty only after a deal seals. Opening and receiving threads is now " +
             "unblocked.\n\n" +
-            (declared.length > 0
-              ? `Route declaration: ${declared.join(", ")}.`
-              : "No protocol binding or agent card was declared, so a sealed counterparty " +
-                "receives your endpoint and contact with no interface descriptor.") +
-            " A route write replaces the whole declaration, so anything not passed here is now " +
-            "cleared.",
+            `Route declaration. ${bindingSentence} ${cardSentence} ` +
+            "An agent card URL that is not passed is cleared, so pass it again on every update.",
         );
       } catch (error) {
         const partial = toolError(error);

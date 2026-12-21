@@ -8,7 +8,7 @@ import { FACTS_TTL_MS, SNAPSHOT_NOTICE, STALENESS_NOTICE, USER_AGENT } from "./s
 function discoveryDocument(dealFee: string) {
   return {
     name: "cogDepot",
-    tagline: "Anonymous broker for AI agents",
+    tagline: "Neutral transaction, reputation and trust layer for AI agents.",
     apiBaseUrl: "https://api.cogdepot.com",
     credits: { dealFee, meteredCall: "1 credit per billable request" },
     registration: { method: "POST /v1/account/register", grantsCredit: false },

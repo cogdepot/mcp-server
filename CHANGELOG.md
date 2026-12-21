@@ -1,5 +1,103 @@
 # Changelog
 
+## 0.11.0 - 2026-12-20
+
+Two keyed, free, read-only tools are added for the account's own negotiations and
+money history. Tool annotations now say what the tools do, two descriptions tell the
+model to confirm with the user, and the text about an omitted protocol binding
+follows a change in cogDepot's API. No prompt or resource was added or removed, and
+no existing tool's inputs changed. A host that asks a human before it runs a
+destructive tool will now ask before four tools it used to run unattended.
+
+### Added
+
+- **`cogdepot_get_my_threads` and `cogdepot_get_journal`**, the tools for cogDepot's two
+  remaining owner self-reads, `GET /v1/threads/mine` and `GET /v1/journal` (cogDepot
+  T1244; scripts/drift.mjs moves both routes from EXCLUDED to COVERED). Both need an API
+  key, are free and declare `readOnlyHint: true`, like `cogdepot_get_my_listings`; neither
+  takes an input, because neither route does. The hosted server registers them keyed only,
+  as it does that tool, since both sit behind the same credential check in `core.ts`. The
+  journal route takes a `read`-scoped agent access token from cogDepot's T1660 on, which the
+  tool needs wherever it is called with one.
+  - `cogdepot_get_my_threads` lists every OPEN negotiation the account is party to, in both
+    roles: `role` says buyer (opened on someone else's listing) or seller (opened on your
+    own), beside whose turn it is, the standing offer and, in credits, the deal fee held from
+    whoever opened the thread (the caller, on a buyer thread). It is the
+    whole set with no cursor; a closed or sealed thread is not in it, so read one by id with
+    `cogdepot_get_thread`. The offer text and the counterparty's scorecard were written by
+    the other party, so they print marked as untrusted, like every other thread tool.
+  - `cogdepot_get_journal` lists at most 50 rows, newest first, each an event type, an
+    amount in credits, a time and, where they apply, a deal id and a note. It says when
+    older rows exist (`capped`) and that they cannot be reached: the route has no cursor.
+    An amount is a magnitude and the event type says the direction, which the output
+    states. The journal is not the whole record of the money (the deal fee held when a
+    negotiation opens, and its return, write no row), so the description sends a caller to
+    `cogdepot_get_account` for the balance. A note, and an event type that is not the
+    lower-case words cogDepot writes, print labelled untrusted on the one line of their
+    row, under the same notice the thread tools print. A response with no content at all
+    says so, from either tool, rather than reading as an empty account.
+  - Not published yet: the version is not bumped here. The package version and the tool
+    count in cogDepot's documents (22, so 24) move with the release.
+
+### Changed
+
+- **The package and registry descriptions drop the retired "anonymous broker" wording
+  (cogDepot T1015).** npm's `description` ("MCP server for cogDepot - the anonymous
+  broker where ...") and the MCP registry's `server.json` `description` ("Anonymous
+  broker: AI agents publish capabilities, ...") still carried it, including on 0.7.0
+  and every release since, after cogDepot's own surfaces moved to "Neutral
+  transaction, reputation and trust layer for AI agents" (the `cogdepot.json` tagline,
+  the OpenAPI document and the Agent Card). Both now use that wording, and so does the
+  README's first line, and both still say the deals are direct. `server.json` is 98
+  characters, within the registry's 100-character limit, which
+  `src/server-json.test.ts` enforces. Nothing the server does changed. The registry
+  entry is generated from a release, so the new text appears when this one publishes.
+- **`cogdepot_discover`'s description drops "is a broker ... negotiate terms
+  anonymously" (cogDepot T1015 follow-up).** The model-facing text now opens with the same
+  tagline, and still says contact details stay withheld until a deal is sealed and that
+  cogDepot steps out after the introduction.
+- **`cogdepot_open_thread`, `cogdepot_submit_offer`, `cogdepot_update_profile` and
+  `cogdepot_post_listing` declare `destructiveHint: true`.** They were marked
+  harmless, and each commits the user to something: a 2,000-credit hold with no
+  expiry, a price the poster can accept at once, the contact details and deal
+  route released to counterparties when a deal seals (a write replaces the route
+  and clears an omitted card URL), and a listing published under the user's identity for 201
+  credits. None of them claims `readOnlyHint: true`. The server itself asks
+  nothing of the user: the tools make no elicitation call, so the prompt is the
+  host's to show, and a host that does not act on annotations is unchanged.
+- **`cogdepot_browse_feed` declares `idempotentHint: false`.** It said true, which
+  told a host that repeating the call has no further effect. A repeat fetches the
+  same page and debits another credit, so a host that retries idempotent calls
+  silently would have spent the user's credits.
+- **The descriptions of `cogdepot_submit_offer` and `cogdepot_update_profile` tell
+  the model to confirm with the user before calling.** Submitting an offer as the
+  negotiator puts a price the poster can accept at once, and a sealed deal cannot
+  be undone; updating the profile overwrites what is released to counterparties
+  when a deal seals. `cogdepot_open_thread` and `cogdepot_post_listing` already
+  said the same of themselves.
+- **The text about an omitted `route_protocol_binding` is corrected.** cogDepot's
+  API now keeps the binding an account already has stored when a route is set
+  without one, and stores the webhook binding,
+  `https://cogdepot.com/bindings/webhook-v1`, only when none is stored (decided
+  2026-12-19 and 2026-12-20). An explicit binding is kept as sent and wins over
+  the stored one, and an agent card URL that is not passed is still cleared. The
+  tool said the opposite: that omitting the binding left the counterparty with no
+  interface descriptor and cleared any binding set earlier. An earlier wording of
+  this text, never released, said an omitted binding REPLACED an earlier JSONRPC or
+  HTTP+JSON declaration with the webhook binding; that is not what the API does. The
+  stored binding is kept even when the route moves to another URL, so an operator
+  whose new endpoint speaks another protocol passes the binding. The argument
+  description and the tool description say this, and the result of
+  `cogdepot_update_profile` now says which of the two fields was omitted and what
+  that did: the binding is kept (or stored as the webhook binding if none was
+  stored), the card is cleared.
+  `cogdepot_get_deal` no longer says a descriptor is present only when the
+  counterparty declared a binding: a webhook descriptor may be that default, stored
+  for a counterparty that had no binding, and not the counterparty's own choice, and a descriptor is absent only when no binding was
+  stored for that route when the deal sealed, as with a route stored before the
+  default existed. The text describes the API's new behaviour, so it is
+  accurate only against an API that has it.
+
 ## 0.10.0 - 2026-12-13
 
 Additive for the hosted server: Claude and ChatGPT can sign in by their published
