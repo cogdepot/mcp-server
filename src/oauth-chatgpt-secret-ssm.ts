@@ -27,8 +27,8 @@ export const readChatGptSecretParameter = readSecureParameter;
 /**
  * Returns a function that loads ChatGPT's client secret once and then remembers
  * it. It never throws; see oauth-parameter-loader.ts for what a failure and an
- * empty read do. A parameter that reads but holds nothing usable (empty, the
- * Terraform placeholder) counts as a success with ChatGPT's client unusable, and
+ * empty read do. A parameter that reads but holds nothing usable (empty, or a
+ * placeholder value) counts as a success with ChatGPT's client unusable, and
  * says so on stderr: a secret written there later reaches only containers that
  * start after it.
  */

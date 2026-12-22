@@ -93,7 +93,7 @@ let chatgptClientSecret: string | undefined;
 
 /**
  * ChatGPT's Cognito client secret, trimmed, or undefined when it cannot be one:
- * unset, blank, or the Terraform placeholder. Undefined leaves ChatGPT's client
+ * unset, blank, or a placeholder value. Undefined leaves ChatGPT's client
  * unusable (see cognitoClientFor), which refuses ChatGPT and touches no one else.
  */
 export function normalizeChatGptClientSecret(raw: string | undefined): string | undefined {

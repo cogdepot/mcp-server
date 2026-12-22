@@ -34,6 +34,37 @@ describe("toRequest", () => {
 
     expect(request.headers.get("cookie")).toBeNull();
   });
+
+  it("carries a POST body as text, decoding a base64-encoded one", async () => {
+    const body = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}';
+    const plain = toRequest({
+      rawPath: "/mcp",
+      headers: { host: "mcp.cogdepot.com" },
+      body,
+      requestContext: { http: { method: "POST" } },
+    });
+    const encoded = toRequest({
+      rawPath: "/mcp",
+      headers: { host: "mcp.cogdepot.com" },
+      body: Buffer.from(body, "utf8").toString("base64"),
+      isBase64Encoded: true,
+      requestContext: { http: { method: "POST" } },
+    });
+
+    expect(await plain.text()).toBe(body);
+    expect(await encoded.text()).toBe(body);
+  });
+
+  it("drops a body on a GET, which a Request may not carry", async () => {
+    const request = toRequest({
+      rawPath: "/mcp",
+      headers: { host: "mcp.cogdepot.com" },
+      body: "ignored",
+      requestContext: { http: { method: "GET" } },
+    });
+
+    expect(await request.text()).toBe("");
+  });
 });
 
 describe("toResult", () => {

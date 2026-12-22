@@ -460,7 +460,7 @@ describe("ChatGPT's client secret", () => {
     ["unset", undefined],
     ["empty", ""],
     ["blank", "  \n"],
-    ["the Terraform placeholder", "PLACEHOLDER_SET_MANUALLY"],
+    ["the placeholder", "PLACEHOLDER_SET_MANUALLY"],
     ["the placeholder with a trailing newline", "PLACEHOLDER_SET_MANUALLY\n"],
   ])("is no secret when %s, which leaves ChatGPT's client unusable", (_, raw) => {
     expect(normalizeChatGptClientSecret(raw)).toBeUndefined();
