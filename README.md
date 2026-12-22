@@ -1061,6 +1061,14 @@ commit's output. It cannot prevent a bad release, only make one loud instead of
 silent; npm allows no free unpublish, so the remedy is always a follow-up
 version. Run it by hand with `npm run verify:published [version]`.
 
+It asks npm for exactly `@cogdepot/mcp-server@<version>` and nothing else, three
+tries 20 seconds apart, each from a fresh empty temporary folder that is removed
+afterwards. The folder matters: run from a checkout of the release, `npx` takes the
+exact spec for the package in the current folder, finds it "installed" and finds
+no command, so every try would fail whatever npm served. Exit `0` means the version
+answered and passed every check, `1` that it answered and a check failed, `2` that
+it never answered and nothing was proven either way.
+
 **To re-run a publish for a tag that is already cut**, dispatch `publish.yml`
 from the tag:
 
@@ -1076,11 +1084,13 @@ the registry publish - are reachable on a re-run. The skip is safe because
 `verify:published` still inspects the tarball npm actually serves; nothing takes
 "already published" on trust.
 
-This exists because 0.8.0 needed it and did not have it. `verify:published` lost
-a propagation race three seconds after a correct publish, the registry steps
-skipped, and every re-run then failed earlier still - on `npm publish`, for a
-version npm already had. The npm release was fine; the registry entry was
-stranded, and no amount of re-running could reach it.
+This exists because 0.8.0 needed it and did not have it. Three seconds after a
+correct publish, `verify:published` failed: run from the checkout, its exact spec
+could not resolve (see above), and its old `@latest` fallback answered with 0.7.0,
+which npm had not yet moved off. The registry steps skipped, and every re-run then
+failed earlier still - on `npm publish`, for a version npm already had. The npm
+release was fine; the registry entry was stranded, and no amount of re-running
+could reach it.
 
 **0.8.1 is the earliest tag this works on.** `workflow_dispatch` runs the
 workflow file at the ref you name, so a tag cut before the hatch existed does

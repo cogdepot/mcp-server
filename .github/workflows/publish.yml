@@ -22,10 +22,11 @@ on:
     tags: ["v*"]
   # Re-run a publish for a tag that is already cut. deploy.yml has had this
   # since 08-27 and publish.yml did not, which cost 0.8.0 its registry entry:
-  # verify:published failed on a propagation race three seconds after a correct
-  # npm publish, the registry steps skipped, and there was no way back. Re-running
-  # the job replays `npm publish`, which npm refuses for a version it already
-  # serves, so every retry failed earlier than the one that mattered.
+  # verify:published failed three seconds after a correct npm publish (run from
+  # the checkout, its exact spec could not resolve, and its old @latest fallback
+  # answered with 0.7.0), the registry steps skipped, and there was no way back.
+  # Re-running the job replays `npm publish`, which npm refuses for a version it
+  # already serves, so every retry failed earlier than the one that mattered.
   #
   # Run it FROM THE TAG, not from a branch. Every step reads the version out of
   # GITHUB_REF, and the guard below refuses a ref that is not a v* tag rather
