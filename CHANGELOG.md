@@ -1,5 +1,88 @@
 # Changelog
 
+## Unreleased
+
+The hosted server signs ChatGPT in as a Cognito client of its own, a confidential
+one the server authenticates with a secret, instead of the public client Claude
+uses, so that a token issued for one app cannot be refreshed as the other's. No
+tool, prompt or resource was added or removed, and the local stdio server is
+unchanged. Claude's sign-in requests reach Cognito unchanged byte for byte, and
+the metadata fields Claude reads do not change. The change needs cogDepot's
+Terraform and API first (see Release order), and a ChatGPT connection made before
+this release signs in once more afterwards.
+
+### Changed
+
+- **ChatGPT and Claude no longer share one Cognito client.** The OAuth relay maps
+  each allowlisted app to its own: Claude to the public client as before, ChatGPT to
+  a confidential one. Cognito binds a refresh token to the client it was issued to,
+  so a token issued for one app cannot be redeemed as the other's. The relay
+  authenticates to Cognito as ChatGPT's client with its secret
+  (`client_secret_basic`) only after ChatGPT's own signed client assertion has
+  verified in full, on both the code exchange and the refresh. The request is
+  sent with no redirect followed, so the secret cannot go anywhere the token
+  endpoint points it, and a redirect from the token endpoint is answered `502`.
+  Anything the caller sent to authenticate (an `Authorization` header, a
+  `client_secret` field) is dropped, and the secret is never attached for Claude,
+  for a client id passed through unmapped, or for a caller that names ChatGPT's
+  Cognito client id itself, which Cognito refuses for want of it. A request naming
+  that client id at `/oauth/authorize` is refused in place, as one naming the public
+  client id already was.
+  - **There is no fallback to the public client.** With no ChatGPT client id
+    configured, ChatGPT is refused on both legs with `400 unauthorized_client`; with
+    the id configured but the secret not loaded (its SSM read failed or has not
+    happened yet), `503 temporarily_unavailable`, so the app keeps a good refresh
+    token over a read that may succeed shortly. Both are decided in place, before
+    any redirect and before anything reaches Cognito, and before the assertion is
+    checked, so a refusal spends no assertion. Relay mode itself still depends on
+    the public client id and the state key alone, so Claude signs in whatever state
+    ChatGPT's client is in.
+  - **The metadata advertises `private_key_jwt`, and its signing algorithms, only
+    when ChatGPT's own client is usable** (its id set and its secret loaded). With
+    both present the document is exactly what it was; Claude's fields do not depend
+    on ChatGPT's client.
+  - **The token check accepts a token issued to ChatGPT's client** as well as the
+    other two, and an unset id never matches. The server refuses to start when
+    ChatGPT's client id is set with OAuth unset, or equals the client id or the
+    public client id.
+
+### Added
+
+- **`COGDEPOT_OAUTH_CHATGPT_CLIENT_ID`, `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET` and
+  `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM`**, for the remote server only (all
+  three are in `server.json`). The first is the confidential client's id. The second
+  is its secret as a value, for a local remote server; the hosted server takes the
+  third instead, the name of an SSM SecureString, and reads it at the first request
+  in parallel with the state key, with the same behaviour: a failed read never fails
+  the request, is logged with the parameter's name and the error's name and never a
+  value, and is retried a minute later; a read that is kept stays for the
+  container's life. The secret is never logged, never returned and never forwarded
+  to a caller.
+- **Template and deploy.** The stack parameter `OAuthChatGptClientId` (a plain
+  string, empty by default) sets `COGDEPOT_OAUTH_CHATGPT_CLIENT_ID`; when it is set,
+  the function also names
+  `/cogdepot/<stage>/cognito_agent_chatgpt_client_secret` in
+  `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM` and its role gets the
+  customer-managed policy `cogdepot-mcp-<stage>-chatgpt-client-secret-read`; empty,
+  it attaches nothing, so a deploy before the policy exists does not roll back.
+  `deploy.yml` reads the id from `/cogdepot/<stage>/cognito_agent_chatgpt_client_id`
+  in both jobs with the public client id's tolerance (a missing or unreadable
+  parameter keeps the stack's value, and nothing sensitive is printed). The
+  workflow never reads the secret.
+
+### Release order
+
+On each stage: (a) cogDepot's Terraform apply, which creates the client, both SSM
+parameters, the secret's read policy, the permissions-boundary allowance and the
+deploy role's permission to attach that policy and read the id; (b) the cogDepot
+API deploy, so the API accepts tokens issued to the new client; (c) this server's
+release. This server's release before (a): ChatGPT cannot sign in or refresh
+(`400 unauthorized_client`) until a deploy after the apply passes the id in; Claude
+is not affected. Before (b): ChatGPT signs in, but the API refuses every keyed call.
+After the release, a ChatGPT connection made before it holds a refresh token of the
+old shared client, which Cognito refuses under the new one, so that user signs in
+once more.
+
 ## 0.11.0 - 2026-12-20
 
 Two keyed, free, read-only tools are added for the account's own negotiations and

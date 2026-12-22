@@ -92,7 +92,9 @@ The `COGDEPOT_OAUTH_*` variables are for the **remote HTTP server only** (`npm r
 |---|---|---|
 | `COGDEPOT_OAUTH_ISSUER` | no | The Cognito user-pool issuer whose access tokens the remote server accepts, e.g. `https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXX`. https only |
 | `COGDEPOT_OAUTH_CLIENT_ID` | no | The app-client id a presented token's `client_id` claim must equal - the binding that stands in for the absent `aud` on a Cognito access token |
-| `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID` | no | A second, public app client (no secret, PKCE) that an allowlisted app's published client id is mapped to on `/oauth/authorize` and `/oauth/token`; a token issued to it is accepted too. It turns the allowlist on only together with a state key (relay mode); alone, the allowlist is off and only that token acceptance changes; unset, nothing changes. Set with OAuth unset is refused at startup |
+| `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID` | no | A second, public app client (no secret, PKCE) that Claude's published client id is mapped to on `/oauth/authorize` and `/oauth/token`; a token issued to it is accepted too. It turns the allowlist on only together with a state key (relay mode); alone, the allowlist is off and only that token acceptance changes; unset, nothing changes. Set with OAuth unset is refused at startup |
+| `COGDEPOT_OAUTH_CHATGPT_CLIENT_ID` | no | ChatGPT's own confidential app client, which ChatGPT's published client id is mapped to on `/oauth/authorize` and `/oauth/token`, so a token issued for one app cannot be refreshed as the other; a token issued to it is accepted too. It must differ from `COGDEPOT_OAUTH_CLIENT_ID` and the public client id, and is refused at startup otherwise, and with OAuth unset. Unset, ChatGPT cannot sign in: it is refused with `400 unauthorized_client` and is never mapped to the public client. Claude is not affected either way |
+| `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET` | no | That client's secret, as a value, for a local remote server. The relay presents it to Cognito, after it has verified ChatGPT's signed client assertion, and never to anyone else. Empty or Terraform's `PLACEHOLDER_SET_MANUALLY` means none. Never logged. The hosted server takes `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM` instead |
 | `COGDEPOT_OAUTH_RESOURCE` | no | This server's own resource identifier, published in the protected-resource-metadata document a `401` points clients at. https only |
 | `COGDEPOT_OAUTH_SCOPES` | no | Space- or comma-separated scopes advertised as available, e.g. `cogdepot/read cogdepot/trade:finalize`. Advertised only; cogDepot itself is the authority on which scope each action requires |
 | `COGDEPOT_OAUTH_STATE_KEY` | no | The OAuth relay's state key, as a value, for a local remote server: at least 32 characters, which turn on relay mode (the relay's own callback, below) where a public client id is also set. Shorter, empty or Terraform's `PLACEHOLDER_SET_MANUALLY` means no key, and relay mode stays off. Never logged. The hosted server takes `COGDEPOT_OAUTH_STATE_KEY_PARAM` instead |
@@ -121,6 +123,18 @@ containers that start after it (a deploy that updates the function starts fresh
 ones). While old and new keys are both live, a sign-in that starts on one
 container and returns to another can be refused. Without relay mode the
 published-identity allowlist is off (see [Remote server](#remote-server)).
+
+ChatGPT's client secret is loaded the same way, in parallel with the state key and
+independently of it. `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM` names the
+SecureString `/cogdepot/<stage>/cognito_agent_chatgpt_client_secret`, set by the
+template only once the stack parameter `OAuthChatGptClientId` is non-empty. A
+failed read does not fail the request either: it is logged with the parameter's
+name and the error's name (never the secret), retried a minute later, and until it
+succeeds ChatGPT is refused with `503 temporarily_unavailable` on both legs, so the
+app keeps a good refresh token rather than discarding it over a read that may
+succeed shortly. Nothing else changes: Claude, own-client OAuth and the keyless
+tools answer as before. A read that returns nothing usable (empty, or the
+placeholder) is logged once and not read again until the container restarts.
 
 ## Tools
 
@@ -422,17 +436,30 @@ names.
   ChatGPT needs no option chosen: it uses this identity on its own when the
   server advertises the `iss` support below.
 
+**Each app signs in as a Cognito client of its own.** Claude is mapped to the
+public app client; ChatGPT to a confidential one (`COGDEPOT_OAUTH_CHATGPT_CLIENT_ID`)
+whose secret only this server holds. Cognito binds a refresh token to the client it
+was issued to, so a token issued for one app cannot be redeemed as the other's.
+The secret is what keeps ChatGPT's own client from being used without ChatGPT:
+this server presents it only after ChatGPT's own signed assertion has verified.
+There is no fallback: when ChatGPT's client has no id, ChatGPT is refused
+(`400 unauthorized_client`), and when it has one but the secret is not loaded,
+ChatGPT is refused (`503 temporarily_unavailable`), on both legs, in place, before
+any redirect and before anything reaches Cognito. ChatGPT is never signed in as Claude's client.
+
 **The allowlist is on only in relay mode**, where the deployment has both a public
 app client id (`COGDEPOT_OAUTH_PUBLIC_CLIENT_ID`) and a state key
 (`COGDEPOT_OAUTH_STATE_KEY`, or the SSM parameter the hosted server reads). Then
 every allowlisted sign-in goes through this server's own callback, and the
-public app client in the pool accepts no other callback, so Cognito never sends
-a code straight to an app:
+app clients in the pool accept no other callback, so Cognito never sends
+a code straight to an app. Relay mode depends on those two alone, so Claude signs
+in whatever state ChatGPT's client is in:
 
 1. `/oauth/authorize` checks the app's `redirect_uri` against its pinned list and
    requires a code flow with one S256 PKCE challenge (anything else is a `400`
    answered in place). It sends Cognito a query built from a fixed list: the
-   public client id, this server's callback `<resource>/oauth/callback`, the
+   app's own Cognito client id (the public client's for Claude, ChatGPT's own for
+   ChatGPT), this server's callback `<resource>/oauth/callback`, the
    app's scope and PKCE challenge, `prompt=login`, and a `state` that carries the
    app's client id, redirect and own `state`, a time and a random nonce, signed
    HMAC-SHA256 with the state key. Every other parameter the app sent is dropped
@@ -440,7 +467,8 @@ a code straight to an app:
    Cognito's sign-in page to have the user sign in even over an existing session
    (the pool uses managed login, which honours it; for Google or GitHub sign-in
    the provider decides whether it asks again). A request that names the public
-   client id itself is refused here in place, since only this server sends it,
+   client id or ChatGPT's client id itself is refused here in place, since only
+   this server sends them,
    and so is one whose RFC 8707 `resource` names another server (`400
    invalid_target`): an app asking for a token for some other server was sent
    here by that server, which would then be handed a cogDepot token. The
@@ -459,20 +487,33 @@ a code straight to an app:
    and `error_description`), the app's own `state`, and `iss` equal to the
    advertised issuer, on success and on error alike. Anything that does not check
    out is a plain-text `400` that redirects nowhere.
-3. `/oauth/token` swaps the client id for the public client and rewrites
-   `redirect_uri` to the callback Cognito issued the code to, refreshes included.
-   ChatGPT's request must carry a JWT client assertion, checked on every grant:
-   RS256 or ES256, signed by a key from ChatGPT's pinned JWKS, `iss` and `sub`
-   equal to its client id, `aud` naming this server's token endpoint exactly and
-   nothing else, `exp` no more than five minutes ahead and not past (with 30
+3. `/oauth/token` swaps the client id for the app's own Cognito client and
+   rewrites `redirect_uri` to the callback Cognito issued the code to, refreshes
+   included. ChatGPT's request must carry a JWT client assertion, checked on every
+   grant: RS256 or ES256, signed by a key from ChatGPT's pinned JWKS, `iss` and
+   `sub` equal to its client id, `aud` naming this server's token endpoint exactly
+   and nothing else, `exp` no more than five minutes ahead and not past (with 30
    seconds' leeway for clock skew), and a `jti` this container has not seen. A
    failure is `401 invalid_client` and nothing reaches Cognito. The assertion
    itself is not forwarded, and a `resource` on another server is refused here
-   too.
+   too. Only after the assertion has verified does the server authenticate to
+   Cognito as ChatGPT's confidential client, with the client id in the form and the
+   secret in an `Authorization` header it builds itself (Cognito's
+   `client_secret_basic`). Whatever the caller sent to authenticate, an
+   `Authorization` header or a `client_secret` field, is dropped. The secret is
+   never attached for Claude, for a client id that is passed through unmapped,
+   or for a caller that names ChatGPT's Cognito client id itself, whose request
+   goes through as sent and which Cognito refuses for want of the secret. That
+   request is sent with redirects not followed, so the secret cannot travel
+   anywhere the token endpoint points it, and a redirect from the token endpoint
+   is answered `502`. The refusals above (no client id, no secret) are decided
+   before the assertion is looked at, so a refused request spends no `jti`.
 
 The authorization-server metadata then advertises
-`client_id_metadata_document_supported`, `authorization_response_iss_parameter_supported`,
-`none` and `private_key_jwt` with the two signing algorithms. Because each app
+`client_id_metadata_document_supported`, `authorization_response_iss_parameter_supported`
+and `none`, and, when ChatGPT's own client is usable (its id is set and its
+secret is loaded), `private_key_jwt` with the two signing algorithms. The fields
+Claude reads do not depend on ChatGPT's client. Because each app
 receives `iss`, an app that checks it against the server it started with (as
 ChatGPT documents it does) cannot be steered by a different server into
 redeeming a cogDepot code at its own token endpoint (an authorization-server
@@ -487,9 +528,10 @@ ChatGPT's pinned JWKS: no redirect followed, a three-second timeout, at most 64
 KiB, cached for ten minutes. A sign-in started just before relay mode turns on or
 off (a deploy, or the key's first read) can fail once and needs a retry.
 
-**Outside relay mode the allowlist is off**, a public client id alone included:
-no client id is mapped, nothing is advertised, and an allowlisted app's request
-goes to Cognito untouched and is refused there, as before the allowlist existed.
+**Outside relay mode the allowlist is off**, a public client id alone included, and
+ChatGPT's client id too: no client id is mapped, nothing is advertised, and an
+allowlisted app's request goes to Cognito untouched and is refused there, as
+before the allowlist existed.
 If "Use Claude's published identity" is refused, that is why; **"Use your own
 OAuth client"**, with a client id and secret registered with cogDepot, works
 either way. "Register automatically" still has nothing to sign in with, because
@@ -625,10 +667,10 @@ staging deploy role must be allowed to attach it (its `iam:PolicyARN` condition
 admits only named policies) before the first release that carries this template.
 Otherwise the role update is denied and the staging deploy rolls back.
 Production attaches no stage-key policy; its role changes only once
-`OAuthStateKey` is enabled (below).
+`OAuthStateKey` is enabled or a ChatGPT client id is set (below).
 
 **The public client id comes from SSM when the deploy role can read it.** The id
-of the public app client allowlisted apps are mapped to lives in the SSM
+of the public app client Claude is mapped to lives in the SSM
 parameter `/cogdepot/<stage>/cognito_agent_public_client_id`, created by the
 cogDepot repository's Terraform. Each deploy job reads it and passes it as the
 stack parameter `OAuthPublicClientId`, which the template hands the function as
@@ -639,6 +681,42 @@ allowed to make, with a warning in the job log that names the parameter but not
 the error, which would carry the account id: the deploy role in `iam_mcp.tf`
 needs `ssm:GetParameter` on that one parameter before the read can succeed. Until
 then, set it with `OAuthPublicClientId=<id>` in the manual deploy below.
+
+**ChatGPT's client id comes from SSM the same way, and its secret does not.** The id
+of ChatGPT's own confidential app client lives in
+`/cogdepot/<stage>/cognito_agent_chatgpt_client_id`, created by the cogDepot
+repository's Terraform with the client. Each deploy job reads it, with exactly the
+tolerance the public client id has (a missing parameter, or a read the role may not
+make, keeps the stack's value and prints no error), and passes it as the stack
+parameter `OAuthChatGptClientId`, which the template hands the function as
+`COGDEPOT_OAUTH_CHATGPT_CLIENT_ID`. The workflow never reads the secret. A non-empty
+`OAuthChatGptClientId` also names the SecureString
+`/cogdepot/<stage>/cognito_agent_chatgpt_client_secret` in
+`COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM`, and attaches the customer-managed
+policy `cogdepot-mcp-<stage>-chatgpt-client-secret-read` to the function's role,
+which the function uses to read the secret itself. Like the state key's policy,
+that one must exist, the function's permissions boundary must allow what it
+grants, and the deploy role must be allowed to attach it before the id is set.
+Empty, the template attaches nothing and names nothing, so a deploy before the
+Terraform apply neither fails nor rolls back. Set it by hand with
+`OAuthChatGptClientId=<id>` in the manual deploy below.
+
+**Release order for ChatGPT's own client, on each stage.** The client was added
+across the cogDepot repository and this one, and the order matters:
+
+1. cogDepot's Terraform apply on the stage: it creates the client, both SSM
+   parameters, the secret's read policy, the permissions-boundary allowance, and
+   the deploy role's permission to attach that policy and to read the id.
+2. The cogDepot API deploy, so the API accepts tokens issued to the new client.
+3. This server's release.
+
+Out of order: this server's release before the apply leaves the id unset, so
+ChatGPT cannot sign in or refresh (`400 unauthorized_client`) until a deploy after
+the apply passes the id in; Claude is not affected. This server's release before
+the API deploy lets ChatGPT sign in, but the API refuses every keyed call. After
+the release, a ChatGPT connection made before it holds a refresh token of the old
+shared client, which Cognito refuses under the new one, so that user signs in once
+more.
 
 **The relay's state key is a switch, `OAuthStateKey`, off by default.** Set to
 `enabled`, the template attaches the customer-managed policy
@@ -689,7 +767,7 @@ aws cloudformation describe-stacks --stack-name cogdepot-mcp-production --query 
 ```
 
 ```bash
-aws cloudformation deploy --template-file infra/sam/.packaged-production.yaml --stack-name cogdepot-mcp-production --capabilities CAPABILITY_IAM --parameter-overrides Stage=production DomainName=mcp.cogdepot.com ApiBaseUrl=https://api.cogdepot.com CertificateArn=<from the table above> OAuthIssuer=<from the table above> OAuthClientId=<from the table above> OAuthResource=https://mcp.cogdepot.com "OAuthScopes=<from the table above>" OAuthPublicClientId=<from the table above, or the SSM parameter> OAuthStateKey=enabled
+aws cloudformation deploy --template-file infra/sam/.packaged-production.yaml --stack-name cogdepot-mcp-production --capabilities CAPABILITY_IAM --parameter-overrides Stage=production DomainName=mcp.cogdepot.com ApiBaseUrl=https://api.cogdepot.com CertificateArn=<from the table above> OAuthIssuer=<from the table above> OAuthClientId=<from the table above> OAuthResource=https://mcp.cogdepot.com "OAuthScopes=<from the table above>" OAuthPublicClientId=<from the table above, or the SSM parameter> OAuthChatGptClientId=<from the table above, or the SSM parameter> OAuthStateKey=enabled
 ```
 
 Staging is the same three commands with `staging` for `production`,

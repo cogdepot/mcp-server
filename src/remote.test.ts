@@ -26,6 +26,7 @@ import type { OAuthConfig } from "./oauth.js";
 import {
   RELAY_BROWSER_COOKIE,
   browserBinding,
+  resetOAuthChatGptClientSecretForTesting,
   resetOAuthStateKeyForTesting,
   signRelayState,
 } from "./oauth-relay.js";
@@ -1949,6 +1950,7 @@ describe("the relay for an app signing in by its published identity", () => {
     };
 
     it("advertises the published-identity signals only in relay mode (a public client id and a state key)", async () => {
+      // With no ChatGPT client the document is Claude's alone: no private_key_jwt.
       const on = await metadata(WITH_PUBLIC);
       expect(on["client_id_metadata_document_supported"]).toBe(true);
       expect(on["authorization_response_iss_parameter_supported"]).toBe(true);
@@ -1956,8 +1958,8 @@ describe("the relay for an app signing in by its published identity", () => {
         "client_secret_basic",
         "client_secret_post",
         "none",
-        "private_key_jwt",
       ]);
+      expect(on).not.toHaveProperty("token_endpoint_auth_signing_alg_values_supported");
 
       const off = await metadata(BASE_CONFIG);
       expect(off).not.toHaveProperty("client_id_metadata_document_supported");
@@ -2032,6 +2034,11 @@ describe("the relay's own callback (relay mode)", () => {
   const SIGNING_APP = "https://chatgpt.com/oauth/client.json";
   const SIGNING_REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect";
   const PUBLIC_CLIENT_ID = "the-public-app-client";
+  // ChatGPT signs in as a Cognito client of its own, whose secret the relay holds.
+  // Both are fixtures: the id is a plain word and the secret is not entropy.
+  const CHATGPT_CLIENT_ID = "the-chatgpt-app-client";
+  const CHATGPT_SECRET = "chatgpt-client-secret-fixture";
+  const CHATGPT_BASIC = `Basic ${Buffer.from(`${CHATGPT_CLIENT_ID}:${CHATGPT_SECRET}`).toString("base64")}`;
   const STATE_KEY = "s".repeat(64);
   const NOW = 1_800_000_000;
   const CONFIG = {
@@ -2041,6 +2048,7 @@ describe("the relay's own callback (relay mode)", () => {
     scopes: ["cogdepot/read"],
     requireSignIn: false,
     publicClientId: PUBLIC_CLIENT_ID,
+    chatgptClientId: CHATGPT_CLIENT_ID,
   } as const;
   const CALLBACK = "https://mcp.cogdepot.com/oauth/callback";
   const TOKEN_ENDPOINT = "https://mcp.cogdepot.com/oauth/token";
@@ -2079,6 +2087,7 @@ describe("the relay's own callback (relay mode)", () => {
   const gate = (options: { key?: string | undefined; config?: OAuthConfig } = {}) =>
     gateWithOAuth(unusedInner, options.config ?? CONFIG, unusedVerifier, {
       stateKey: () => ("key" in options ? options.key : STATE_KEY),
+      chatgptClientSecret: () => CHATGPT_SECRET,
       assertionKeys: () => appKeys,
       nowSeconds: () => clock,
     });
@@ -2328,7 +2337,8 @@ describe("the relay's own callback (relay mode)", () => {
       recordUpstream();
       const params = { ...claudeAuthorize, client_id: SIGNING_APP, redirect_uri: SIGNING_REDIRECT };
 
-      expect(query(await gate().fetch(authorize(params))).get("client_id")).toBe(PUBLIC_CLIENT_ID);
+      // ChatGPT's own client, never the public one Claude is mapped to.
+      expect(query(await gate().fetch(authorize(params))).get("client_id")).toBe(CHATGPT_CLIENT_ID);
       // Off: its client id goes to Cognito as sent, as any unknown one does.
       expect(query(await gate({ key: undefined }).fetch(authorize(params))).get("client_id")).toBe(SIGNING_APP);
     });
@@ -2603,14 +2613,15 @@ describe("the relay's own callback (relay mode)", () => {
       expect(form.get("code_verifier")).toBe("v");
     });
 
-    it("verifies the signing app's assertion, then forwards as the public client without it", async () => {
+    it("verifies the signing app's assertion, then forwards as its own client, authenticated by the relay, without it", async () => {
       const calls = recordUpstream();
 
       const response = await gate().fetch(token(await signingExchange()));
 
       expect(response.status).toBe(200);
       const form = sentForm(calls);
-      expect(form.get("client_id")).toBe(PUBLIC_CLIENT_ID);
+      expect(form.get("client_id")).toBe(CHATGPT_CLIENT_ID);
+      expect(calls.find((c) => c.url === COGNITO.token_endpoint)?.authorization).toBe(CHATGPT_BASIC);
       expect(form.get("redirect_uri")).toBe(CALLBACK);
       expect(form.get("code_verifier")).toBe("the-verifier");
       expect(form.has("client_assertion")).toBe(false);
@@ -2622,7 +2633,7 @@ describe("the relay's own callback (relay mode)", () => {
       const { client_id: _omitted, ...withoutClientId } = await signingExchange();
 
       expect((await gate().fetch(token(withoutClientId))).status).toBe(200);
-      expect(sentForm(calls).get("client_id")).toBe(PUBLIC_CLIENT_ID);
+      expect(sentForm(calls).get("client_id")).toBe(CHATGPT_CLIENT_ID);
     });
 
     it("checks the assertion on a refresh too", async () => {
@@ -2635,7 +2646,7 @@ describe("the relay's own callback (relay mode)", () => {
       };
 
       expect((await gate().fetch(token({ ...refresh, client_assertion: await assertion() }))).status).toBe(200);
-      expect(sentForm(calls).get("client_id")).toBe(PUBLIC_CLIENT_ID);
+      expect(sentForm(calls).get("client_id")).toBe(CHATGPT_CLIENT_ID);
       expect((await gate().fetch(token(refresh))).status).toBe(401);
     });
 
@@ -2804,6 +2815,7 @@ describe("the relay's own callback (relay mode)", () => {
     afterEach(() => {
       vi.unstubAllEnvs();
       resetOAuthStateKeyForTesting();
+      resetOAuthChatGptClientSecretForTesting();
     });
 
     it("turns relay mode on from COGDEPOT_OAUTH_STATE_KEY, and off without it", async () => {

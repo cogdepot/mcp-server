@@ -114,12 +114,74 @@ describe("the deploy log stays free of the account id", () => {
 
   it("classifies a failed SSM read without printing the CLI's error, which names the account", () => {
     // An AccessDenied message carries the role and parameter ARNs, account id
-    // included, and this repository's Actions logs are public.
-    for (const line of WORKFLOW.split("\n").filter((l) => /\becho\b/.test(l))) {
-      expect(line).not.toContain("ssm-error.txt");
+    // included, and this repository's Actions logs are public. Two reads per job
+    // (the public client's id and ChatGPT's), each with its own error file.
+    for (const file of ["ssm-error.txt", "ssm-chatgpt-error.txt"]) {
+      for (const line of WORKFLOW.split("\n").filter((l) => /\becho\b/.test(l))) {
+        expect(line).not.toContain(file);
+      }
+      expect(WORKFLOW).not.toMatch(new RegExp(`cat ${file.replace(".", "\\.")}|head -c \\d+ ${file.replace(".", "\\.")}`));
+      expect(WORKFLOW.split(`grep -q AccessDenied ${file}`)).toHaveLength(3);
     }
-    expect(WORKFLOW).not.toMatch(/cat ssm-error\.txt|head -c \d+ ssm-error\.txt/);
-    expect(WORKFLOW.split("grep -q AccessDenied ssm-error.txt")).toHaveLength(3);
+  });
+});
+
+describe("ChatGPT's own Cognito client reaches the function", () => {
+  // Without these, ChatGPT is refused in the deployment whatever the code does:
+  // the id is optional, and an absent one is not an error. And attaching a policy
+  // that does not exist rolls the stack back, so everything below is conditional.
+  const WORKFLOW = readFileSync(".github/workflows/deploy.yml", "utf8").replace(/\r\n/g, "\n");
+  const ID_PARAM = "/cogdepot/$STAGE/cognito_agent_chatgpt_client_id";
+
+  it("declares OAuthChatGptClientId as a plain String defaulting empty, so a stack deploys before the parameter exists", () => {
+    expect(TEMPLATE).toMatch(/\n {2}OAuthChatGptClientId:\n {4}Type: String\n {4}Default: ""\n/);
+    expect(TEMPLATE).toContain('HasChatGptClient: !Not [!Equals [!Ref OAuthChatGptClientId, ""]]');
+  });
+
+  it("hands the id to the function as COGDEPOT_OAUTH_CHATGPT_CLIENT_ID", () => {
+    expect(TEMPLATE).toMatch(/\n\s+COGDEPOT_OAUTH_CHATGPT_CLIENT_ID: !Ref OAuthChatGptClientId\n/);
+  });
+
+  it("names the SecureString, not its value, and only when the client id is set", () => {
+    expect(TEMPLATE).toMatch(
+      /COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM: !If\n\s+- HasChatGptClient\n\s+- !Sub \/cogdepot\/\$\{Stage\}\/cognito_agent_chatgpt_client_secret\n\s+- ""\n/,
+    );
+    // The value variable is for a local server; the template never sets it, and
+    // no stack parameter carries the secret.
+    expect(TEMPLATE).not.toMatch(/COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET:/);
+    expect(TEMPLATE).not.toMatch(/\n {2}OAuthChatGptClientSecret/i);
+  });
+
+  it("attaches the secret's read policy only when the client id is set", () => {
+    expect(TEMPLATE).toMatch(
+      /- !If\n\s+- HasChatGptClient\n\s+- !Sub arn:\$\{AWS::Partition\}:iam::\$\{AWS::AccountId\}:policy\/cogdepot-mcp-\$\{Stage\}-chatgpt-client-secret-read\n\s+- !Ref AWS::NoValue\n/,
+    );
+  });
+
+  it("reads the id from each stage's SSM parameter in both deploy jobs, with the public id's tolerance", () => {
+    expect(WORKFLOW.split(`--name "${ID_PARAM}"`)).toHaveLength(3);
+    expect(WORKFLOW.split('OVERRIDES+=("OAuthChatGptClientId=$CHATGPT_CLIENT_ID")')).toHaveLength(3);
+    // A carried-forward value is dropped before the fresh one is added.
+    expect(WORKFLOW.split("grep -v '^OAuthChatGptClientId='")).toHaveLength(3);
+    expect(WORKFLOW.split("grep -q ParameterNotFound ssm-chatgpt-error.txt")).toHaveLength(3);
+    expect(WORKFLOW.split("grep -q AccessDenied ssm-chatgpt-error.txt")).toHaveLength(3);
+    expect(WORKFLOW.split("2>ssm-chatgpt-error.txt")).toHaveLength(3);
+    const jobs = WORKFLOW.split(/\n {2}(?=staging:|production:)/).slice(1);
+    for (const job of jobs) {
+      const drop = job.indexOf("grep -v '^OAuthChatGptClientId='");
+      expect(drop, job.slice(0, 12)).toBeGreaterThan(-1);
+      expect(drop).toBeLessThan(job.indexOf('OVERRIDES+=("OAuthChatGptClientId='));
+      expect(job.indexOf('OVERRIDES+=("OAuthChatGptClientId=')).toBeLessThan(job.indexOf("aws cloudformation deploy"));
+    }
+  });
+
+  it("never reads the secret, and never puts a client id on a line that prints", () => {
+    expect(WORKFLOW).not.toContain("cognito_agent_chatgpt_client_secret");
+    expect(WORKFLOW).not.toMatch(/--with-decryption/);
+    for (const line of WORKFLOW.split("\n").filter((l) => /\becho\b/.test(l))) {
+      expect(line).not.toContain("$CHATGPT_CLIENT_ID");
+      expect(line).not.toContain("$PUBLIC_CLIENT_ID");
+    }
   });
 });
 

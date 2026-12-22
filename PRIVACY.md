@@ -124,8 +124,16 @@ key (`COGDEPOT_OAUTH_STATE_KEY`, or on the hosted server the SSM parameter
 `COGDEPOT_OAUTH_STATE_KEY_PARAM` names), an app on a short allowlist written into
 the code (Claude and ChatGPT) can sign in by its published client id; with
 either missing, the allowlist is off. The server forwards that app's own sign-in
-requests to the Cognito user pool with the client id swapped for the public one,
-refuses a redirect address the app did not publish, and answers the sign-in
+requests to the Cognito user pool with the client id swapped for the Cognito
+client of that app's own: the public one for Claude, and for ChatGPT a
+confidential one (`COGDEPOT_OAUTH_CHATGPT_CLIENT_ID`), so that a token issued for
+one app cannot be redeemed as the other's. ChatGPT's client has a secret
+(`COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET`, or on the hosted server the SSM parameter
+`COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM` names), which the server holds only in
+memory, never logs, never returns to a caller and sends only to the Cognito token
+endpoint, and only after it has verified ChatGPT's own signed request. Without that
+client or its secret ChatGPT is refused and nothing is forwarded for it. The server
+also refuses a redirect address the app did not publish, and answers the sign-in
 redirect itself. The app's redirect address and its own `state` travel through
 Cognito inside a signed `state` and come back to the app unchanged. For the ten
 minutes a sign-in may take, the browser holds one cookie from this server,

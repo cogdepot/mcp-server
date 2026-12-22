@@ -9,30 +9,23 @@
  * One difference from the stage key, on purpose: a failed read never fails the
  * request. Without the key, relay mode is off and the published-identity
  * allowlist with it, which leaves a working server (own-client OAuth and the
- * keyless tools); a
- * stage key's absence, by contrast, breaks every call. So a failure is logged
- * (the parameter's name and the error, never a value) and retried after a pause.
+ * keyless tools); a stage key's absence, by contrast, breaks every call. So a
+ * failure is logged (the parameter's name and the error, never a value) and
+ * retried after a pause. The loading itself is oauth-parameter-loader.ts, shared
+ * with ChatGPT's client secret.
  */
 
-import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
-
 import { oauthStateKey, setOAuthStateKey } from "./oauth-relay.js";
-import type { ParameterReader } from "./stage-key-ssm.js";
+import { PARAMETER_RETRY_MS, parameterLoader, readSecureParameter } from "./oauth-parameter-loader.js";
 
 /** How long after a failed read the next request tries again, in milliseconds. */
-export const STATE_KEY_RETRY_MS = 60_000;
+export const STATE_KEY_RETRY_MS = PARAMETER_RETRY_MS;
 
 /**
  * Reads the named SecureString and returns its value, or undefined when it has
  * none. Throws on a failed read.
  */
-export async function readStateKeyParameter(
-  parameterName: string,
-  reader: ParameterReader = new SSMClient({}),
-): Promise<string | undefined> {
-  const result = await reader.send(new GetParameterCommand({ Name: parameterName, WithDecryption: true }));
-  return result.Parameter?.Value;
-}
+export const readStateKeyParameter = readSecureParameter;
 
 /**
  * Returns a function that loads the state key once and then remembers it.
@@ -50,24 +43,17 @@ export function stateKeyLoader(
   read: (name: string) => Promise<string | undefined> = (name) => readStateKeyParameter(name),
   now: () => number = Date.now,
 ): () => Promise<void> {
-  const name = parameterName?.trim();
-  if (!name) return async () => {};
-  let loaded = false;
-  let retryAfter = 0;
-  return async () => {
-    if (loaded || now() < retryAfter) return;
-    try {
-      setOAuthStateKey(await read(name));
-      loaded = true;
-      if (oauthStateKey() === undefined) {
-        process.stderr.write(
-          `mcp: the OAuth state key parameter ${name} holds no usable key (empty, the placeholder, or under 32 characters); relay mode stays off until the function restarts\n`,
-        );
-      }
-    } catch (error) {
-      retryAfter = now() + STATE_KEY_RETRY_MS;
-      const cause = error instanceof Error ? error.name : "unknown error";
-      process.stderr.write(`mcp: could not read the OAuth state key parameter ${name} (${cause}); relay mode stays off\n`);
-    }
-  };
+  return parameterLoader({
+    parameterName,
+    read,
+    now,
+    apply: setOAuthStateKey,
+    isUsable: () => oauthStateKey() !== undefined,
+    messages: {
+      unusable: (name) =>
+        `mcp: the OAuth state key parameter ${name} holds no usable key (empty, the placeholder, or under 32 characters); relay mode stays off until the function restarts\n`,
+      failed: (name, cause) =>
+        `mcp: could not read the OAuth state key parameter ${name} (${cause}); relay mode stays off\n`,
+    },
+  });
 }

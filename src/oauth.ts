@@ -47,15 +47,23 @@ export interface OAuthConfig {
    */
   readonly requireSignIn: boolean;
   /**
-   * The public (no secret, PKCE) app-client id that an allowlisted app's
-   * published client id is mapped to on the authorize and token legs. Absent
-   * means the allowlist is off; so does a state key's absence (see
-   * ALLOWLISTED_CLIENTS): no metadata flag is advertised and an allowlisted
-   * URL is forwarded as any other client id. The verifier depends on this id
-   * alone, not on the state key: set, it accepts tokens issued to either
-   * client; absent, only `clientId`.
+   * The public (no secret, PKCE) app-client id that Claude's published client id
+   * is mapped to on the authorize and token legs. Absent means the allowlist is
+   * off; so does a state key's absence (see ALLOWLISTED_CLIENTS): no metadata
+   * flag is advertised and an allowlisted URL is forwarded as any other client
+   * id. The verifier depends on this id alone, not on the state key: set, it
+   * accepts tokens issued to it as well as to `clientId`.
    */
   readonly publicClientId?: string;
+  /**
+   * ChatGPT's own confidential app client (it has a secret, which the relay
+   * holds): the Cognito client an allowlisted ChatGPT sign-in is mapped to, so a
+   * token issued for one app cannot be refreshed as the other. Absent means
+   * ChatGPT cannot sign in through the relay (it is refused, never mapped to the
+   * public client). The verifier accepts a token issued to it when set, with or
+   * without relay mode.
+   */
+  readonly chatgptClientId?: string;
 }
 
 /**
@@ -71,6 +79,8 @@ export type AllowlistedClient =
       readonly redirectUris: readonly string[];
       /** The document's `token_endpoint_auth_method`: no client authentication. */
       readonly tokenEndpointAuthMethod: "none";
+      /** The Cognito client the relay signs this app in as: the shared public one. */
+      readonly cognitoClient: "public";
     }
   | {
       readonly clientId: string;
@@ -82,6 +92,13 @@ export type AllowlistedClient =
        * for this app, with no redirects followed.
        */
       readonly jwksUri: string;
+      /**
+       * The Cognito client the relay signs this app in as: its own confidential
+       * one, which the relay authenticates with a secret after checking the app's
+       * assertion. Only an app that proves itself with an assertion can map here,
+       * so no unauthenticated app can reach the secret.
+       */
+      readonly cognitoClient: "chatgpt";
     };
 
 /** The signing algorithms a client assertion may use. */
@@ -108,12 +125,18 @@ export const CLIENT_ASSERTION_ALGORITHMS: readonly string[] = ["RS256", "ES256"]
  *
  * The allowlist is on only in relay mode (a public client id and a state key):
  * every allowlisted sign-in then returns through the relay's own callback, which
- * adds `iss`, and the public Cognito client accepts no other callback. So
- * Cognito never sends a public-client code straight to an app, and an app that
+ * adds `iss`, and the Cognito clients the apps are mapped to accept no other
+ * callback. So Cognito never sends a code straight to an app, and an app that
  * checks `iss` against the server it started with (ChatGPT documents that it
  * does; Claude's documentation does not say) cannot be steered into redeeming
  * one at another server's token endpoint (an authorization-server mix-up).
  * Without relay mode no client id is mapped at all.
+ *
+ * Each app is mapped to its own Cognito client (`cognitoClient`): Claude to the
+ * public one, ChatGPT to a confidential one of its own. Cognito binds a refresh
+ * token to the client it was issued to, so one app's token cannot be redeemed as
+ * the other's, here or at Cognito. ChatGPT's client is never swapped for the
+ * public one: with its own client unconfigured, ChatGPT is refused.
  *
  * If a document changes, its entry is updated by hand after reading it again.
  */
@@ -122,12 +145,14 @@ export const ALLOWLISTED_CLIENTS: readonly AllowlistedClient[] = [
     clientId: "https://claude.ai/oauth/mcp-oauth-client-metadata",
     redirectUris: ["https://claude.ai/api/mcp/auth_callback"],
     tokenEndpointAuthMethod: "none",
+    cognitoClient: "public",
   },
   {
     clientId: "https://chatgpt.com/oauth/client.json",
     redirectUris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
     tokenEndpointAuthMethod: "private_key_jwt",
     jwksUri: "https://chatgpt.com/oauth/jwks.json",
+    cognitoClient: "chatgpt",
   },
 ];
 
@@ -160,12 +185,14 @@ export function resolveOAuthConfig(values: {
   scopes?: readonly string[] | undefined;
   requireSignIn?: boolean | undefined;
   publicClientId?: string | undefined;
+  chatgptClientId?: string | undefined;
 }): OAuthConfig | undefined {
   const issuer = values.issuer?.trim();
   const clientId = values.clientId?.trim();
   const resource = values.resource?.trim();
   const requireSignIn = values.requireSignIn ?? false;
   const publicClientId = values.publicClientId?.trim() || undefined;
+  const chatgptClientId = values.chatgptClientId?.trim() || undefined;
 
   if (!issuer && !clientId && !resource) {
     // Requiring sign-in with nothing to sign in to would leave the server open
@@ -182,6 +209,11 @@ export function resolveOAuthConfig(values: {
         "A public client id is set but OAuth is not configured. Set the issuer, client id and resource too, or drop it.",
       );
     }
+    if (chatgptClientId) {
+      throw new InvalidOAuthConfigError(
+        "A ChatGPT client id is set but OAuth is not configured. Set the issuer, client id and resource too, or drop it.",
+      );
+    }
     return undefined;
   }
 
@@ -194,6 +226,16 @@ export function resolveOAuthConfig(values: {
   assertHttpsUrl(issuer, "issuer");
   assertHttpsUrl(resource, "resource");
 
+  // ChatGPT's own client is what keeps its tokens apart from the others'. Sharing
+  // an id with either of the other two would put them back on one client, so a
+  // token issued for one app could be redeemed as the other's: refused rather
+  // than run that way.
+  if (chatgptClientId && (chatgptClientId === clientId || chatgptClientId === publicClientId)) {
+    throw new InvalidOAuthConfigError(
+      "The ChatGPT client id must differ from the client id and the public client id: a client of its own is what keeps its tokens apart.",
+    );
+  }
+
   return {
     issuer,
     clientId,
@@ -203,6 +245,7 @@ export function resolveOAuthConfig(values: {
     // Only present when set, so a deployment without one resolves to exactly the
     // configuration it had before the allowlist existed.
     ...(publicClientId ? { publicClientId } : {}),
+    ...(chatgptClientId ? { chatgptClientId } : {}),
   };
 }
 
@@ -262,13 +305,16 @@ export function protectedResourceMetadata(config: OAuthConfig): Record<string, u
  *    rather than Cognito's default openid/email/phone/profile;
  *  - only in relay mode (`relay`, which takes a public client id too), where the
  *    published-identity allowlist is on: `client_id_metadata_document_supported`
- *    is true; "none" and `private_key_jwt` join
- *    `token_endpoint_auth_methods_supported`, with the algorithms a client
- *    assertion may use; and `authorization_response_iss_parameter_supported` is
- *    true, since the relay returns `iss` in every allowlisted app's authorization
- *    response (a client id that is not allowlisted still gets Cognito's own
- *    redirect, with no `iss`). Outside relay mode the document is exactly what
- *    it was before the allowlist existed.
+ *    is true; "none" joins `token_endpoint_auth_methods_supported`; and
+ *    `authorization_response_iss_parameter_supported` is true, since the relay
+ *    returns `iss` in every allowlisted app's authorization response (a client
+ *    id that is not allowlisted still gets Cognito's own redirect, with no
+ *    `iss`). Outside relay mode the document is exactly what it was before the
+ *    allowlist existed;
+ *  - `private_key_jwt` and its signing algorithms are advertised only when
+ *    ChatGPT's own client is usable too (`chatgptClientUsable`: its id is set and
+ *    its secret is loaded), since that is the one app that signs in with it. The
+ *    fields Claude reads do not depend on it.
  *
  * jwks_uri and the signing-algorithm fields pass through as Cognito's, because the
  * tokens are still Cognito's and carry Cognito's `iss` - which is what the verifier
@@ -279,6 +325,7 @@ export function authorizationServerMetadata(
   config: OAuthConfig,
   upstream: Record<string, unknown>,
   relay = false,
+  chatgptClientUsable = false,
 ): Record<string, unknown> {
   const base = config.resource.replace(/\/+$/, "");
   return {
@@ -294,9 +341,11 @@ export function authorizationServerMetadata(
           client_id_metadata_document_supported: true,
           token_endpoint_auth_methods_supported: withAuthMethods(
             upstream["token_endpoint_auth_methods_supported"],
-            ["none", "private_key_jwt"],
+            chatgptClientUsable ? ["none", "private_key_jwt"] : ["none"],
           ),
-          token_endpoint_auth_signing_alg_values_supported: [...CLIENT_ASSERTION_ALGORITHMS],
+          ...(chatgptClientUsable
+            ? { token_endpoint_auth_signing_alg_values_supported: [...CLIENT_ASSERTION_ALGORITHMS] }
+            : {}),
           authorization_response_iss_parameter_supported: true,
         }
       : {}),
@@ -331,7 +380,12 @@ export function createCognitoVerifier(
   // refetches on an unknown kid, so it is built once per verifier not per request.
   getKey: JWTVerifyGetKey = createRemoteJWKSet(new URL(`${config.issuer}/.well-known/jwks.json`)),
 ): { verifyAccessToken(token: string): Promise<AuthInfo> } {
-  const acceptedClientIds = [config.clientId, ...(config.publicClientId ? [config.publicClientId] : [])];
+  // An unset id is dropped, so a token with no client_id never matches it.
+  const acceptedClientIds = [
+    config.clientId,
+    ...(config.publicClientId ? [config.publicClientId] : []),
+    ...(config.chatgptClientId ? [config.chatgptClientId] : []),
+  ];
   return {
     async verifyAccessToken(token: string): Promise<AuthInfo> {
       let payload: JWTPayload;
@@ -346,10 +400,9 @@ export function createCognitoVerifier(
 
       // Cognito-specific claims, checked explicitly. token_use guards against an
       // ID token being presented where an access token is required; client_id is
-      // the binding that stands in for the absent `aud`. Either configured client
-      // binds: the confidential one, or the public one allowlisted apps are mapped
-      // to. An unset public id is dropped, so a token with no client_id never
-      // matches it.
+      // the binding that stands in for the absent `aud`. Any configured client
+      // binds: the confidential one, the public one Claude is mapped to, or the
+      // one of ChatGPT's own.
       if (payload["token_use"] !== "access") {
         throw invalidToken("not an access token (token_use is not 'access')");
       }

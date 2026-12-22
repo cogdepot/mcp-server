@@ -16,6 +16,7 @@
 
 import { Buffer } from "node:buffer";
 
+import { chatGptSecretLoader } from "./oauth-chatgpt-secret-ssm.js";
 import { stateKeyLoader } from "./oauth-state-key-ssm.js";
 import { createRemoteHandler } from "./remote.js";
 import { stageKeyLoader } from "./stage-key-ssm.js";
@@ -36,6 +37,12 @@ const ensureStageKey = stageKeyLoader(process.env["COGDEPOT_STAGE_KEY_PARAM"]);
 // Unset, or unreadable, leaves relay mode off rather than failing the request:
 // see oauth-state-key-ssm.ts.
 const ensureOAuthStateKey = stateKeyLoader(process.env["COGDEPOT_OAUTH_STATE_KEY_PARAM"]);
+
+// ChatGPT's Cognito client secret, read from the SSM parameter this variable
+// names. Unset, or unreadable, leaves ChatGPT's client unusable (ChatGPT is
+// refused as temporarily unavailable) rather than failing the request: see
+// oauth-chatgpt-secret-ssm.ts. Independent of the state key's read.
+const ensureOAuthChatGptSecret = chatGptSecretLoader(process.env["COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM"]);
 
 /** The subset of the API Gateway v2 (HTTP API) proxy event this adapter reads. */
 export interface ApiGatewayV2Event {
@@ -63,7 +70,9 @@ export interface ApiGatewayV2Result {
 
 export async function handler(event: ApiGatewayV2Event): Promise<ApiGatewayV2Result> {
   await ensureStageKey();
-  await ensureOAuthStateKey();
+  // Neither loader throws, so neither read can make the other fail, and they run
+  // side by side: a cold start pays one SSM round trip for the two, not one each.
+  await Promise.all([ensureOAuthStateKey(), ensureOAuthChatGptSecret()]);
   const request = toRequest(event);
   const response = await remoteHandler.fetch(request);
   const result = await toResult(response);

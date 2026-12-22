@@ -204,7 +204,8 @@ export const OAUTH_REDIRECT_URI_REFUSED =
 /**
  * The relay's own callback (relay mode): Cognito returns an allowlisted app's
  * sign-in here, and the relay sends it on to the app with `iss` added. Registered
- * as a callback on the public Cognito app client, so it must not move.
+ * as a callback on each Cognito app client an allowlisted app is mapped to (the
+ * public one and ChatGPT's own), so it must not move.
  */
 export const OAUTH_CALLBACK_PATH = "/oauth/callback";
 
@@ -222,11 +223,32 @@ export const OAUTH_AUTHORIZE_SHAPE_REFUSED =
 export const OAUTH_APP_STATE_REFUSED = "state may appear at most once and be at most 1024 characters.";
 
 /**
- * An authorize request that names the public app client itself (relay mode).
- * Only the relay sends that client id, and straight to Cognito, so no app has a
- * reason to send it here.
+ * An authorize request that names one of the Cognito app clients the relay maps
+ * to (the public one, or ChatGPT's own) itself (relay mode). Only the relay sends
+ * those client ids, and straight to Cognito, so no app has a reason to send one
+ * here.
  */
 export const OAUTH_PUBLIC_CLIENT_REFUSED = "This client id is used only by this server's own sign-in relay.";
+
+/**
+ * An allowlisted app whose own Cognito client this server has no id for: answered
+ * 400 `unauthorized_client` on both legs, never mapped to another app's client.
+ */
+export const OAUTH_APP_CLIENT_NOT_CONFIGURED = "This server has no sign-in client set up for this app.";
+
+/**
+ * An allowlisted app whose own Cognito client's secret is not loaded (its read
+ * failed or has not happened yet): answered 503 `temporarily_unavailable` on both
+ * legs, so the app keeps a good refresh token and tries again.
+ */
+export const OAUTH_APP_CLIENT_UNAVAILABLE = "This app's sign-in is temporarily unavailable. Try again shortly.";
+
+/**
+ * The token endpoint answered a request the relay had authenticated with a
+ * client secret by sending the client elsewhere. The redirect is never followed,
+ * so the secret cannot go with it: answered 502.
+ */
+export const OAUTH_TOKEN_ENDPOINT_REDIRECTED = "token endpoint answered with a redirect";
 
 /** A token request that names an allowlisted app's `client_id` more than once. */
 export const OAUTH_CLIENT_ID_REPEATED = "client_id may appear only once.";

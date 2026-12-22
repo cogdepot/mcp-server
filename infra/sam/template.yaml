@@ -71,11 +71,30 @@ Parameters:
     Default: ""
     Description: >
       COGDEPOT_OAUTH_PUBLIC_CLIENT_ID - the public (no secret, PKCE) agent
-      app-client id that allowlisted apps' published client ids are mapped to.
-      The allowlist is on only with OAuthStateKey enabled as well; empty, or
+      app-client id that Claude's published client id is mapped to. The
+      allowlist is on only with OAuthStateKey enabled as well; empty, or
       without the state key, it is off. A plain String rather than an SSM-typed
       parameter, so a stack deploys before the parameter exists; deploy.yml reads
       /cogdepot/<stage>/cognito_agent_public_client_id and passes it in.
+
+  OAuthChatGptClientId:
+    Type: String
+    Default: ""
+    Description: >
+      COGDEPOT_OAUTH_CHATGPT_CLIENT_ID - ChatGPT's own confidential agent
+      app-client id, which ChatGPT's published client id is mapped to, so that a
+      token issued to one app cannot be refreshed as the other. Empty, ChatGPT
+      cannot sign in (it is refused, never mapped to the public client); Claude
+      is not affected either way. A non-empty value also names the SecureString
+      /cogdepot/<stage>/cognito_agent_chatgpt_client_secret in the function's
+      environment and attaches the customer-managed policy
+      cogdepot-mcp-<stage>-chatgpt-client-secret-read to its role, which
+      cogDepot's Terraform (iam_mcp.tf) must create, allow in the function's
+      permissions boundary and let the deploy role attach before this is set. A
+      plain String rather than an SSM-typed parameter, so a stack deploys before
+      the parameter exists; deploy.yml reads
+      /cogdepot/<stage>/cognito_agent_chatgpt_client_id and passes it in. The
+      secret itself is never a parameter: the function reads it from SSM.
 
   OAuthStateKey:
     Type: String
@@ -121,6 +140,12 @@ Conditions:
 
   # The OAuth relay's state key: its read policy and parameter name, or nothing.
   HasOAuthStateKey: !Equals [!Ref OAuthStateKey, enabled]
+
+  # ChatGPT's own Cognito client: its secret's read policy and parameter name, or
+  # nothing. Keyed on the id, which the deploy reads from SSM only once the
+  # cogDepot Terraform has created the client, the secret and the policy, so a
+  # deploy before that attaches nothing that does not exist.
+  HasChatGptClient: !Not [!Equals [!Ref OAuthChatGptClientId, ""]]
 
   # Retention differs by stage: staging carries connector smoke traffic with no
   # forensic value, production is the agent-facing front door.
@@ -256,7 +281,8 @@ Resources:
       # boundary above, is cogDepot's Terraform (iam_mcp.tf), which must also let
       # the deploy role attach it - apply that first, or the role update is
       # denied and the deploy rolls back. Production gets no stage-key policy;
-      # its role changes only once OAuthStateKey is enabled (the entry below).
+      # its role changes only once OAuthStateKey is enabled or a ChatGPT client id
+      # is set (the entries below).
       # SAM adds the basic execution role on its own.
       Policies:
         - !If
@@ -269,6 +295,13 @@ Resources:
         - !If
           - HasOAuthStateKey
           - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/cogdepot-mcp-${Stage}-oauth-state-key-read
+          - !Ref AWS::NoValue
+        # Both stages, only once OAuthChatGptClientId is set: the read of ChatGPT's
+        # client secret. Same rule again: cogDepot's Terraform creates it, its
+        # boundary allows it and the deploy role may attach it, first.
+        - !If
+          - HasChatGptClient
+          - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/cogdepot-mcp-${Stage}-chatgpt-client-secret-read
           - !Ref AWS::NoValue
       CodeUri: ../../lambda-dist
       Handler: index.handler
@@ -283,6 +316,17 @@ Resources:
           # Optional on top of the four above: the allowlist needs it AND the
           # state key below; either missing leaves it off.
           COGDEPOT_OAUTH_PUBLIC_CLIENT_ID: !Ref OAuthPublicClientId
+          # ChatGPT's own client, also optional: empty, ChatGPT is refused (400
+          # unauthorized_client) and nothing else changes.
+          COGDEPOT_OAUTH_CHATGPT_CLIENT_ID: !Ref OAuthChatGptClientId
+          # The NAME of the SecureString holding that client's secret, never the
+          # secret. Empty without the client id. A read that fails is logged and
+          # retried, and ChatGPT is refused as temporarily unavailable (503) until
+          # it succeeds; nothing else is affected.
+          COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM: !If
+            - HasChatGptClient
+            - !Sub /cogdepot/${Stage}/cognito_agent_chatgpt_client_secret
+            - ""
           # The NAME of the SecureString holding the relay's state key, never the
           # key. Empty leaves relay mode off; so does a read that fails, which is
           # logged and retried rather than failing the request.

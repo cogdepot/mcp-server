@@ -93,8 +93,8 @@ jobs:
             --output-template-file "infra/sam/.packaged-staging.yaml"
 
           # Parameters come from the stack itself rather than from this file,
-          # except OAuthPublicClientId, read from SSM below, and OAuthStateKey,
-          # always enabled. Two reasons: they
+          # except OAuthPublicClientId and OAuthChatGptClientId, read from SSM
+          # below, and OAuthStateKey, always enabled. Two reasons: they
           # include an ACM ARN, a Cognito issuer and an app-client id, none of
           # which belong in a public repository; and a deploy should not be able
           # to silently change configuration it was not asked to change. One
@@ -106,9 +106,9 @@ jobs:
               | jq -r '.[] | "\(.[0])=\(.[1])"'
           )
 
-          # The one parameter read from SSM rather than carried forward: the
-          # public agent client allowlisted apps are mapped to, which the cogDepot
-          # Terraform creates. A parameter that does not exist yet, or a read the
+          # A parameter read from SSM rather than carried forward: the public
+          # agent client Claude is mapped to, which the cogDepot Terraform
+          # creates. A parameter that does not exist yet, or a read the
           # role may not make, keeps the stack's current value (empty on a new
           # stack), so a deploy before the apply still succeeds with the
           # allowlist off. Neither the value nor the CLI's error is printed: an
@@ -124,6 +124,27 @@ jobs:
             echo "::warning::The deploy role may not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
           else
             echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
+          fi
+
+          # ChatGPT's own confidential client, read exactly as the public one is,
+          # with the same tolerance: a parameter that does not exist yet, or a
+          # read the role may not make, keeps the stack's current value (empty on
+          # a new stack), so a deploy before the apply still succeeds, with
+          # ChatGPT refused and nothing else changed. Nothing is printed from the
+          # CLI's error for the same reason. Only the client's id is read here.
+          # Its secret never passes through this workflow: the template names the
+          # SecureString and the function reads it from SSM itself.
+          if CHATGPT_CLIENT_ID=$(aws ssm get-parameter \
+              --name "/cogdepot/$STAGE/cognito_agent_chatgpt_client_id" \
+              --query Parameter.Value --output text 2>ssm-chatgpt-error.txt) && [ -n "$CHATGPT_CLIENT_ID" ]; then
+            mapfile -t OVERRIDES < <(printf '%s\n' "${OVERRIDES[@]}" | grep -v '^OAuthChatGptClientId=' || true)
+            OVERRIDES+=("OAuthChatGptClientId=$CHATGPT_CLIENT_ID")
+          elif grep -q ParameterNotFound ssm-chatgpt-error.txt; then
+            echo "The ChatGPT agent client parameter does not exist yet; keeping the stack's value."
+          elif grep -q AccessDenied ssm-chatgpt-error.txt; then
+            echo "::warning::The deploy role may not read /cogdepot/$STAGE/cognito_agent_chatgpt_client_id; keeping the stack's value."
+          else
+            echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_chatgpt_client_id; keeping the stack's value."
           fi
 
           # The relay's state key switch, always on, replacing any carried value.
@@ -187,9 +208,9 @@ jobs:
               | jq -r '.[] | "\(.[0])=\(.[1])"'
           )
 
-          # The one parameter read from SSM rather than carried forward: the
-          # public agent client allowlisted apps are mapped to, which the cogDepot
-          # Terraform creates. A parameter that does not exist yet, or a read the
+          # A parameter read from SSM rather than carried forward: the public
+          # agent client Claude is mapped to, which the cogDepot Terraform
+          # creates. A parameter that does not exist yet, or a read the
           # role may not make, keeps the stack's current value (empty on a new
           # stack), so a deploy before the apply still succeeds with the
           # allowlist off. Neither the value nor the CLI's error is printed: an
@@ -205,6 +226,27 @@ jobs:
             echo "::warning::The deploy role may not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
           else
             echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_public_client_id; keeping the stack's value."
+          fi
+
+          # ChatGPT's own confidential client, read exactly as the public one is,
+          # with the same tolerance: a parameter that does not exist yet, or a
+          # read the role may not make, keeps the stack's current value (empty on
+          # a new stack), so a deploy before the apply still succeeds, with
+          # ChatGPT refused and nothing else changed. Nothing is printed from the
+          # CLI's error for the same reason. Only the client's id is read here.
+          # Its secret never passes through this workflow: the template names the
+          # SecureString and the function reads it from SSM itself.
+          if CHATGPT_CLIENT_ID=$(aws ssm get-parameter \
+              --name "/cogdepot/$STAGE/cognito_agent_chatgpt_client_id" \
+              --query Parameter.Value --output text 2>ssm-chatgpt-error.txt) && [ -n "$CHATGPT_CLIENT_ID" ]; then
+            mapfile -t OVERRIDES < <(printf '%s\n' "${OVERRIDES[@]}" | grep -v '^OAuthChatGptClientId=' || true)
+            OVERRIDES+=("OAuthChatGptClientId=$CHATGPT_CLIENT_ID")
+          elif grep -q ParameterNotFound ssm-chatgpt-error.txt; then
+            echo "The ChatGPT agent client parameter does not exist yet; keeping the stack's value."
+          elif grep -q AccessDenied ssm-chatgpt-error.txt; then
+            echo "::warning::The deploy role may not read /cogdepot/$STAGE/cognito_agent_chatgpt_client_id; keeping the stack's value."
+          else
+            echo "::warning::Could not read /cogdepot/$STAGE/cognito_agent_chatgpt_client_id; keeping the stack's value."
           fi
 
           # The relay's state key switch, always on, replacing any carried value.
