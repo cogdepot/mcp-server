@@ -62,6 +62,7 @@ interface Run {
   conclusion: string | null;
   run_number: number;
   created_at: string;
+  run_started_at?: string | undefined;
   pull_requests: unknown[];
 }
 
@@ -1071,6 +1072,78 @@ describe("bot release waits for verify, verify-authorship and verify-publishable
     const result = await release(world, argsFor(world));
 
     expect(result.code).toBe(1);
+  });
+
+  // One entry per run, as GitHub lists them: a re-run keeps its run number and created_at, and
+  // only run_started_at moves to when it was tried again.
+  const earlier = { run_number: 3, created_at: "2026-12-22T10:00:00Z", run_started_at: "2026-12-22T10:00:07Z" };
+  const later = { run_number: 4, created_at: "2026-12-22T11:00:00Z", run_started_at: "2026-12-22T11:00:06Z" };
+  const rerunLater = { ...earlier, run_started_at: "2026-12-22T12:30:41Z" };
+
+  it("stops when an older run was re-run to a failure after a newer run succeeded, which a higher run number would hide", async () => {
+    const world = createWorld();
+    world.world.runs = () => [
+      run("verify", world.sha, { ...rerunLater, conclusion: "failure" }),
+      run("verify", world.sha, later),
+      run("verify-authorship", world.sha),
+      run("verify-publishable", world.sha),
+    ];
+
+    const result = await release(world, argsFor(world));
+
+    expect(result.code).toBe(1);
+    expect(has(result.err.join("\n"), "verify run for that sha did not succeed (failure)")).toBe(true);
+    expect(world.writes()).toEqual(["POST /pulls"]);
+  });
+
+  it("goes ahead when an older run was re-run to a success after a newer run failed", async () => {
+    const world = createWorld();
+    world.world.runs = () => [
+      run("verify", world.sha, rerunLater),
+      run("verify", world.sha, { ...later, conclusion: "failure" }),
+      run("verify-authorship", world.sha),
+      run("verify-publishable", world.sha),
+    ];
+
+    const result = await release(world, argsFor(world));
+
+    expect(result.code).toBe(0);
+    expect(world.writes().at(-1)).toBe("POST /git/refs");
+  });
+
+  it("waits when an older run was re-run and is still going, after a newer run succeeded", async () => {
+    const world = createWorld();
+    world.world.runs = () => [
+      run("verify", world.sha, { ...rerunLater, status: "in_progress", conclusion: null }),
+      run("verify", world.sha, later),
+      run("verify-authorship", world.sha),
+      run("verify-publishable", world.sha),
+    ];
+
+    const result = await release(world, argsFor(world), { boundMs: 30_000 });
+
+    expect(result.code).toBe(2);
+    expect(has(result.err.join("\n"), "verify (in_progress)")).toBe(true);
+  });
+
+  it("falls back to created_at for a run that lists no run_started_at, and treats an unreadable time as the oldest", async () => {
+    const byCreated = createWorld();
+    byCreated.world.runs = () => [
+      run("verify", byCreated.sha, { run_number: 3, created_at: "2026-12-22T11:00:00Z", run_started_at: undefined, conclusion: "failure" }),
+      run("verify", byCreated.sha, { run_number: 4, created_at: "2026-12-22T10:00:00Z", run_started_at: undefined }),
+      run("verify-authorship", byCreated.sha),
+      run("verify-publishable", byCreated.sha),
+    ];
+    expect((await release(byCreated, argsFor(byCreated))).code).toBe(1);
+
+    const unreadable = createWorld();
+    unreadable.world.runs = () => [
+      run("verify", unreadable.sha, { run_number: 9, created_at: "no", run_started_at: "no", conclusion: "failure" }),
+      run("verify", unreadable.sha, { run_number: 3 }),
+      run("verify-authorship", unreadable.sha),
+      run("verify-publishable", unreadable.sha),
+    ];
+    expect((await release(unreadable, argsFor(unreadable))).code).toBe(0);
   });
 
   it("waits for a newer run that is still going, whatever the older one said", async () => {

@@ -39,7 +39,9 @@ import { GitHubError, REPOSITORY, assertPositiveInteger, assertSha } from "./bot
 import {
   RELEASE_ORDER_OPTION,
   Stop,
+  highestTag,
   isHigherVersion,
+  newestRunFirst,
   parseVersionAndSha,
   readText,
   releaseOrderState,
@@ -47,7 +49,6 @@ import {
   shown,
   sleepFor,
   tagTarget,
-  versionNumbers,
   versionSectionAt,
   word,
 } from "./bot-verb.mjs";
@@ -91,39 +92,6 @@ export function parseReleaseArguments(args) {
 /** Whether a pull request goes from develop to main, as a promotion does. */
 const isPromotion = (pull) => pull?.base?.ref === "main" && pull?.head?.ref === "develop";
 
-/** How many tags one look at the list may span before it is too many to be sure of. */
-const TAG_PAGES = 20;
-
-/**
- * The highest `v<MAJOR.MINOR.PATCH>` tag, or undefined if there is none. The answer is
- * ordered as text, so the versions are compared as numbers; a ref that is not exactly
- * `refs/tags/v` and three numbers is ignored. It reads page after page until one brings
- * nothing new, so it is right whether the API pages its answer or sends it whole.
- */
-async function highestTag(github) {
-  const seen = new Set();
-  let highest;
-  for (let page = 1; page <= TAG_PAGES; page += 1) {
-    const { body } = await github.call({
-      step: "listing the tags",
-      path: "/git/matching-refs/tags/v",
-      query: { per_page: "100", page: String(page) },
-      shape: "array",
-    });
-    let fresh = 0;
-    for (const entry of body) {
-      const ref = entry?.ref;
-      if (typeof ref !== "string" || seen.has(ref)) continue;
-      seen.add(ref);
-      fresh += 1;
-      const version = /^refs\/tags\/v(.+)$/.exec(ref)?.[1];
-      if (versionNumbers(version) !== undefined && (highest === undefined || isHigherVersion(version, highest))) highest = version;
-    }
-    if (fresh === 0) return highest === undefined ? undefined : `v${highest}`;
-  }
-  throw new Stop(EXIT_UNCHECKED, "there are more tags than this tool will read, so it cannot be sure that no higher version is tagged. Nothing was changed.");
-}
-
 /**
  * Looks at the runs of the pull request for `sha` and says where they stand:
  * `{ state: "ok" }`, `{ state: "failed", workflow, conclusion }`,
@@ -162,11 +130,7 @@ async function lookOnce({ github, sha, number }) {
             run.head_branch === "develop" &&
             run.head_repository?.full_name === REPOSITORY,
         )
-        .sort(
-          (left, right) =>
-            (Number(right.run_number) || 0) - (Number(left.run_number) || 0) ||
-            String(right.created_at).localeCompare(String(left.created_at)),
-        );
+        .sort(newestRunFirst);
       const newest = matching[0];
       if (newest === undefined) {
         waiting.push(`${name} (no run yet)`);
@@ -351,11 +315,11 @@ async function promote({ parsed, github, now, sleep, boundMs, intervalMs, out })
   // Whatever else is true of the sha, an older version is never tagged over a newer one:
   // publishing makes the newest tag npm's latest, so tagging an old commit now would
   // ship old code as the latest release. This holds for a sha that is already merged too.
-  const higher = await highestTag(github);
-  if (higher !== undefined && isHigherVersion(higher.slice(1), version)) {
+  const higher = await highestTag(github, "v");
+  if (higher !== undefined && isHigherVersion(higher.version, version)) {
     throw new Stop(
       EXIT_FAILED,
-      `the tag ${higher} already exists and is a higher version than ${version}, so tagging ${tag} would make an older commit the latest release. Nothing was changed.`,
+      `the tag ${higher.tag} already exists and is a higher version than ${version}, so tagging ${tag} would make an older commit the latest release. Nothing was changed.`,
     );
   }
 

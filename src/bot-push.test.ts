@@ -825,7 +825,12 @@ describe("the bot command", () => {
     const verbs = Object.keys(VERBS);
 
     // The file each verb lives in: `release` is in the promotion module.
-    const files: Record<string, string> = { push: "bot-push.mjs", release: "bot-promote.mjs", production: "bot-production.mjs" };
+    const files: Record<string, string> = {
+      push: "bot-push.mjs",
+      release: "bot-promote.mjs",
+      production: "bot-production.mjs",
+      retry: "bot-retry.mjs",
+    };
     expect(verbs).toEqual(Object.keys(files));
     for (const verb of verbs) {
       expect(existsSync(join(repositoryRoot, "scripts", files[verb] ?? "missing"))).toBe(true);

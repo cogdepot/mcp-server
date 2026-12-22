@@ -92,6 +92,9 @@ function timedOut(error) {
  * below 300 other than 204 the body is read as JSON and must be an `object` (the
  * default) or an `array`, per `shape`; for any other accepted status (a 404 the
  * caller expects, say) the body is not read at all. Resolves `{ status, body }`.
+ *
+ * `shape: "none"` is for a call whose answer is its status: the body is never read,
+ * whatever the status, so an empty one (a 201 that says nothing) is not an error.
  */
 export function createGitHub({ token, fetch: fetchFn = globalThis.fetch, timeoutMs = REQUEST_TIMEOUT_MS }) {
   if (!isUsableToken(token)) throw new GitHubError("there is no usable token to ask GitHub with");
@@ -133,7 +136,17 @@ export function createGitHub({ token, fetch: fetchFn = globalThis.fetch, timeout
 
     const status = response.status;
     if (!ok.includes(status)) throw new GitHubError(`${step} failed: HTTP ${status}`, { status });
-    if (status >= 300 || status === 204) return { status, body: undefined };
+    if (status >= 300 || status === 204 || shape === "none") {
+      if (shape === "none") {
+        // Nothing is read, so let the connection go rather than hold a body nobody wants.
+        try {
+          await response.body?.cancel();
+        } catch {
+          // Not being able to cancel it changes nothing about the answer.
+        }
+      }
+      return { status, body: undefined };
+    }
 
     let parsed;
     try {

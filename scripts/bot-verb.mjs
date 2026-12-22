@@ -10,7 +10,7 @@
  * unexpected, without its text.
  */
 
-import { EXIT_FAILED } from "./bot-git.mjs";
+import { EXIT_FAILED, EXIT_UNCHECKED } from "./bot-git.mjs";
 import { GitHubError, SHA_PATTERN, assertSha, createGitHub, decodeFile, isUsableToken } from "./bot-github.mjs";
 import { BotTokenError, mintInstallationToken } from "./bot-token.mjs";
 import { findVersionSection, releaseOrderHeading } from "./changelog.mjs";
@@ -106,6 +106,66 @@ export function isHigherVersion(left, right) {
     if (a[index] !== b[index]) return a[index] > b[index];
   }
   return false;
+}
+
+/** How many pages of the tag list one look may span before it is too many to be sure of. */
+const TAG_PAGES = 20;
+/** The kinds of version tag there are: the release's, and the one that deploys it to production. */
+const TAG_PREFIXES = Object.freeze(["v", "production/v"]);
+
+/**
+ * The highest tag of a kind: `{ tag, version }` for the highest `<prefix><MAJOR.MINOR.PATCH>`
+ * tag, or undefined if there is none. `prefix` is `v` or `production/v`. The answer is
+ * ordered as text, so the versions are compared as numbers; a ref that is not exactly the
+ * prefix and three numbers is ignored. It reads page after page until one brings nothing
+ * new, so it is right whether the API pages its answer or sends it whole.
+ */
+export async function highestTag(github, prefix = "v") {
+  if (!TAG_PREFIXES.includes(prefix)) throw new GitHubError("listing the tags failed: that kind of tag is not one to list");
+  const seen = new Set();
+  let highest;
+  for (let page = 1; page <= TAG_PAGES; page += 1) {
+    const { body } = await github.call({
+      step: "listing the tags",
+      path: `/git/matching-refs/tags/${prefix}`,
+      query: { per_page: "100", page: String(page) },
+      shape: "array",
+    });
+    let fresh = 0;
+    for (const entry of body) {
+      const ref = entry?.ref;
+      if (typeof ref !== "string" || seen.has(ref)) continue;
+      seen.add(ref);
+      fresh += 1;
+      const version = ref.startsWith(`refs/tags/${prefix}`) ? ref.slice(`refs/tags/${prefix}`.length) : undefined;
+      if (versionNumbers(version) !== undefined && (highest === undefined || isHigherVersion(version, highest))) highest = version;
+    }
+    if (fresh === 0) return highest === undefined ? undefined : { tag: `${prefix}${highest}`, version: highest };
+  }
+  throw new Stop(EXIT_UNCHECKED, "there are more tags than this tool will read, so it cannot be sure that no higher version is tagged. Nothing was changed.");
+}
+
+/**
+ * When a run last started, as a time, or the oldest time if it cannot be read. GitHub
+ * lists one entry per run, at its latest attempt, and a re-run keeps the run's number
+ * and `created_at` while `run_started_at` moves to the re-run, so only that says which
+ * run was last tried; `created_at` stands in when it is missing.
+ */
+export function startedAt(run) {
+  const time = Date.parse(run.run_started_at ?? run.created_at);
+  return Number.isNaN(time) ? Number.NEGATIVE_INFINITY : time;
+}
+
+/** A sort comparison that puts the run that started last first; the run number and then the attempt break a tie. */
+export function newestRunFirst(left, right) {
+  // `Number.NEGATIVE_INFINITY` for an unreadable time, so compare, never subtract.
+  const leftStarted = startedAt(left);
+  const rightStarted = startedAt(right);
+  if (leftStarted !== rightStarted) return leftStarted > rightStarted ? -1 : 1;
+  return (
+    (Number(right.run_number) || 0) - (Number(left.run_number) || 0) ||
+    (Number(right.run_attempt) || 0) - (Number(left.run_attempt) || 0)
+  );
 }
 
 /**

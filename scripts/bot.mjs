@@ -22,12 +22,14 @@ import { EXIT_FAILED } from "./bot-git.mjs";
 import { PRODUCTION_USAGE, runProduction } from "./bot-production.mjs";
 import { RELEASE_USAGE, runRelease } from "./bot-promote.mjs";
 import { PUSH_USAGE, runPush } from "./bot-push.mjs";
+import { RETRY_USAGE, runRetry } from "./bot-retry.mjs";
 
 /** Verb name to its handler and its line of usage. */
 export const VERBS = Object.freeze({
   push: Object.freeze({ usage: PUSH_USAGE, run: runPush }),
   release: Object.freeze({ usage: RELEASE_USAGE, run: runRelease }),
   production: Object.freeze({ usage: PRODUCTION_USAGE, run: runProduction }),
+  retry: Object.freeze({ usage: RETRY_USAGE, run: runRetry }),
 });
 
 export function usageText() {

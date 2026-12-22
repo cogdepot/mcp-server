@@ -232,6 +232,67 @@ describe("an answer", () => {
     expect(jsonSpy).not.toHaveBeenCalled();
   });
 
+  describe("when the caller says it is its status and nothing more (shape none)", () => {
+    it("is a success on an empty 201, which GitHub may send, and is never read", async () => {
+      const { github } = client(() => new Response(null, { status: 201 }));
+
+      expect(await github.call({ step: "a step", method: "POST", path: "/actions/runs/1/rerun-failed-jobs", ok: [201], shape: "none" })).toEqual({
+        status: 201,
+        body: undefined,
+      });
+    });
+
+    it("is a success on a 201 whose body is not JSON, or is JSON of any shape", async () => {
+      for (const body of ["<html>no</html>", "{}", "[]", "null", "42"]) {
+        const { github } = client(() => new Response(body, { status: 201 }));
+
+        const answer = await github.call({ step: "a step", method: "POST", path: "/x", ok: [201], shape: "none" });
+
+        expect(answer).toEqual({ status: 201, body: undefined });
+      }
+    });
+
+    it("does not read the body of any status, and hands back an accepted refusal as its status", async () => {
+      const jsonSpy = vi.fn(async () => ({}));
+      const { github } = client(() => ({ status: 409, json: jsonSpy }) as unknown as Response);
+
+      expect(await github.call({ step: "a step", method: "POST", path: "/x", ok: [201, 409], shape: "none" })).toEqual({
+        status: 409,
+        body: undefined,
+      });
+      expect(jsonSpy).not.toHaveBeenCalled();
+    });
+
+    it("still refuses a status the caller did not accept, naming it", async () => {
+      const { github } = client(() => new Response(null, { status: 500 }));
+
+      const error = await failureOf(github.call({ step: "a step", method: "POST", path: "/x", ok: [201], shape: "none" }));
+
+      expect(error.message).toBe("a step failed: HTTP 500");
+      expect(error.status).toBe(500);
+    });
+
+    it("lets go of the body, and is not troubled if that fails", async () => {
+      const cancel = vi.fn(async () => undefined);
+      const first = client(() => ({ status: 201, body: { cancel } }) as unknown as Response);
+      await first.github.call({ step: "a step", method: "POST", path: "/x", ok: [201], shape: "none" });
+      expect(cancel).toHaveBeenCalledTimes(1);
+
+      const second = client(
+        () =>
+          ({
+            status: 201,
+            body: {
+              cancel: async () => {
+                throw new Error("already closed");
+              },
+            },
+          }) as unknown as Response,
+      );
+      expect((await second.github.call({ step: "a step", method: "POST", path: "/x", ok: [201], shape: "none" })).status).toBe(201);
+    });
+  });
+
   it("is not read for a 204", async () => {
     const jsonSpy = vi.fn(async () => ({}));
     const { github } = client(() => ({ status: 204, json: jsonSpy }) as unknown as Response);

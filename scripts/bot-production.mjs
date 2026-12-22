@@ -36,6 +36,7 @@ import { GitHubError, REPOSITORY } from "./bot-github.mjs";
 import {
   RELEASE_ORDER_OPTION,
   Stop,
+  newestRunFirst,
   parseVersionAndSha,
   releaseOrderState,
   runVerb,
@@ -74,17 +75,6 @@ const TAG_RUN_EVENTS = Object.freeze(["push", "workflow_dispatch"]);
 const PUSH_ONLY = Object.freeze(["push"]);
 
 /**
- * When a run last started, as a time, or the oldest time if it cannot be read. GitHub
- * lists one entry per run, at its latest attempt, and a re-run keeps the run's number
- * and `created_at` while `run_started_at` moves to the re-run, so only that says which
- * run was last tried; `created_at` stands in when it is missing.
- */
-function startedAt(run) {
-  const time = Date.parse(run.run_started_at ?? run.created_at);
-  return Number.isNaN(time) ? Number.NEGATIVE_INFINITY : time;
-}
-
-/**
  * The newest `deploy.yml` run of `branch` (a tag name) at `sha` that was started by one
  * of `events`, or undefined. The query narrows the answer, and every run is matched
  * again here by workflow file, event, branch and commit, because a query is not a
@@ -109,16 +99,7 @@ async function newestDeployRun({ github, branch, sha, events, step }) {
         run.head_branch === branch &&
         run.head_sha === sha,
     )
-    .sort((left, right) => {
-      // `Number.NEGATIVE_INFINITY` for an unreadable time, so compare, never subtract.
-      const leftStarted = startedAt(left);
-      const rightStarted = startedAt(right);
-      if (leftStarted !== rightStarted) return leftStarted > rightStarted ? -1 : 1;
-      return (
-        (Number(right.run_number) || 0) - (Number(left.run_number) || 0) ||
-        (Number(right.run_attempt) || 0) - (Number(left.run_attempt) || 0)
-      );
-    })[0];
+    .sort(newestRunFirst)[0];
 }
 
 /** Waits, within the bound, for the deploy run the production tag starts. Resolves the run, or undefined. */

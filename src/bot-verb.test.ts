@@ -12,8 +12,24 @@ import * as botVerb from "../scripts/bot-verb.mjs";
  * so that a change to one is seen here and not only as a verb's message changing.
  */
 
-const { Stop, isHigherVersion, parseVersionAndSha, releaseOrderState, runVerb, shown, tagTarget, versionNumbers, word } = botVerb as {
+const {
+  Stop,
+  highestTag,
+  isHigherVersion,
+  newestRunFirst,
+  parseVersionAndSha,
+  releaseOrderState,
+  runVerb,
+  shown,
+  startedAt,
+  tagTarget,
+  versionNumbers,
+  word,
+} = botVerb as {
   Stop: new (code: number, message: string) => Error & { code: number };
+  highestTag: (github: unknown, prefix?: string) => Promise<{ tag: string; version: string } | undefined>;
+  newestRunFirst: (left: Record<string, unknown>, right: Record<string, unknown>) => number;
+  startedAt: (run: Record<string, unknown>) => number;
   isHigherVersion: (left: unknown, right: unknown) => boolean;
   parseVersionAndSha: (options: { args: string[]; verb: string; usage: string }) => Record<string, unknown>;
   releaseOrderState: (section: unknown, done: boolean) => { state: string; heading?: string };
@@ -191,5 +207,142 @@ describe("running a verb", () => {
     const { err } = await unexpected(undefined);
 
     expect(err).toEqual(["bot: the command stopped on an unexpected error."]);
+  });
+});
+
+describe("the highest tag of a kind", () => {
+  /** A client that answers the tag list from a list of tag names, paged as asked. */
+  function tagLister(names: string[], options: { pageSize?: number; ignorePage?: boolean } = {}) {
+    const asked: Array<{ path: string; page: string | null }> = [];
+    const call = vi.fn(async ({ path, query }: { path: string; query: Record<string, string> }) => {
+      asked.push({ path, page: query.page ?? null });
+      const prefix = path.replace("/git/matching-refs/tags/", "");
+      const matching = names.filter((name) => name.startsWith(prefix)).sort();
+      const page = Number(query.page);
+      const slice = options.ignorePage
+        ? matching
+        : options.pageSize === undefined
+          ? page === 1
+            ? matching
+            : []
+          : matching.slice((page - 1) * options.pageSize, page * options.pageSize);
+      return { status: 200, body: slice.map((name) => ({ ref: `refs/tags/${name}`, object: { type: "commit", sha: newSha() } })) };
+    });
+    return { github: { call }, asked };
+  }
+
+  it("is the tag and version, compared as numbers: 0.10.0 is above 0.9.1", async () => {
+    const { github } = tagLister(["v0.9.1", "v0.10.0", "v0.9.0"]);
+
+    expect(await highestTag(github, "v")).toEqual({ tag: "v0.10.0", version: "0.10.0" });
+  });
+
+  it("is undefined when there is none", async () => {
+    expect(await highestTag(tagLister([]).github, "v")).toBeUndefined();
+    expect(await highestTag(tagLister(["v1.0", "vnext"]).github, "v")).toBeUndefined();
+  });
+
+  it("looks at tags of the kind asked for and no other, by the prefix in the path", async () => {
+    const { github, asked } = tagLister(["v0.1.0", "v9.0.0", "production/v0.5.0", "production/v0.7.0"]);
+
+    expect(await highestTag(github, "production/v")).toEqual({ tag: "production/v0.7.0", version: "0.7.0" });
+    expect(await highestTag(github, "v")).toEqual({ tag: "v9.0.0", version: "9.0.0" });
+    expect(asked[0]?.path).toBe("/git/matching-refs/tags/production/v");
+    expect(asked.at(-1)?.path).toBe("/git/matching-refs/tags/v");
+  });
+
+  it("defaults to release tags", async () => {
+    const { github } = tagLister(["v0.1.0", "production/v5.0.0"]);
+
+    expect(await highestTag(github)).toEqual({ tag: "v0.1.0", version: "0.1.0" });
+  });
+
+  it("refuses a kind of tag it was not written for, without asking", async () => {
+    const { github } = tagLister(["v0.1.0"]);
+
+    for (const prefix of ["", "x", "staging/v", "v/", "../v", "production/"]) {
+      await expect(highestTag(github, prefix)).rejects.toThrow("not one to list");
+    }
+    expect(github.call).not.toHaveBeenCalled();
+  });
+
+  it("ignores a ref that is not exactly the prefix and three numbers", async () => {
+    const { github } = tagLister(["v0.1.0", "v9.0.0-rc.1", "v99", "v01.0.0", "v9.0.0.1", "v9.0.0+b"]);
+
+    expect(await highestTag(github, "v")).toEqual({ tag: "v0.1.0", version: "0.1.0" });
+  });
+
+  it("reads every page when the list is paged, and stops when a page brings nothing new", async () => {
+    const { github, asked } = tagLister(["v0.1.0", "v0.2.0", "v0.3.0", "v0.4.0", "v0.99.0"], { pageSize: 2 });
+
+    expect(await highestTag(github, "v")).toEqual({ tag: "v0.99.0", version: "0.99.0" });
+    expect(asked.map((entry) => entry.page)).toEqual(["1", "2", "3", "4"]);
+  });
+
+  it("stops when the API sends the same list for every page", async () => {
+    const { github, asked } = tagLister(["v0.1.0", "v0.2.0"], { ignorePage: true });
+
+    expect(await highestTag(github, "v")).toEqual({ tag: "v0.2.0", version: "0.2.0" });
+    expect(asked).toHaveLength(2);
+  });
+
+  it("stops with exit 2, saying it cannot be sure, when the list never ends", async () => {
+    const github = {
+      call: vi.fn(async ({ query }: { query: Record<string, string> }) => ({
+        status: 200,
+        body: [{ ref: `refs/tags/v0.0.${query.page}`, object: { type: "commit", sha: newSha() } }],
+      })),
+    };
+
+    await expect(highestTag(github, "v")).rejects.toMatchObject({ code: 2 });
+    await expect(highestTag(github, "v")).rejects.toThrow("more tags than this tool will read");
+  });
+});
+
+describe("when a run last started", () => {
+  it("is its run_started_at as a time, or its created_at when that is missing", () => {
+    expect(startedAt({ run_started_at: "2026-12-22T12:30:00Z", created_at: "2026-12-22T10:00:00Z" })).toBe(Date.UTC(2026, 11, 22, 12, 30));
+    expect(startedAt({ created_at: "2026-12-22T10:00:00Z" })).toBe(Date.UTC(2026, 11, 22, 10, 0));
+    expect(startedAt({ run_started_at: undefined, created_at: "2026-12-22T10:00:00Z" })).toBe(Date.UTC(2026, 11, 22, 10, 0));
+  });
+
+  it("is the oldest time when it cannot be read", () => {
+    for (const run of [{}, { created_at: "no" }, { run_started_at: "no", created_at: "2026-12-22T10:00:00Z" }, { run_started_at: null }]) {
+      expect(startedAt(run as Record<string, unknown>)).toBe(Number.NEGATIVE_INFINITY);
+    }
+  });
+
+  it("reads an offset: 13:00 at +05:00 is 08:00 UTC", () => {
+    expect(startedAt({ created_at: "2026-12-22T13:00:00+05:00" })).toBe(Date.UTC(2026, 11, 22, 8, 0));
+  });
+});
+
+describe("which of two runs is newest", () => {
+  const order = (...runs: Array<Record<string, unknown>>) => [...runs].sort(newestRunFirst).map((run) => run.name);
+
+  it("is the one that started last, whatever its run number", () => {
+    expect(
+      order(
+        { name: "re-run", run_number: 3, created_at: "2026-12-22T10:00:00Z", run_started_at: "2026-12-22T12:30:00Z" },
+        { name: "later", run_number: 4, created_at: "2026-12-22T11:00:00Z", run_started_at: "2026-12-22T11:00:05Z" },
+      ),
+    ).toEqual(["re-run", "later"]);
+  });
+
+  it("breaks a tie in time by run number, then by attempt", () => {
+    const same = { created_at: "2026-12-22T10:00:00Z", run_started_at: "2026-12-22T10:00:05Z" };
+
+    expect(order({ name: "three", run_number: 3, ...same }, { name: "four", run_number: 4, ...same })).toEqual(["four", "three"]);
+    expect(
+      order({ name: "first", run_number: 3, run_attempt: 1, ...same }, { name: "second", run_number: 3, run_attempt: 2, ...same }),
+    ).toEqual(["second", "first"]);
+  });
+
+  it("puts a run with an unreadable time last, however its pair compares, and never returns NaN", () => {
+    const readable = { name: "readable", run_number: 1, created_at: "2026-12-22T10:00:00Z" };
+    const unreadable = { name: "unreadable", run_number: 9, created_at: "no" };
+
+    expect(order(unreadable, readable)).toEqual(["readable", "unreadable"]);
+    expect(Number.isNaN(newestRunFirst(unreadable, { ...unreadable, run_number: 2 }))).toBe(false);
   });
 });
