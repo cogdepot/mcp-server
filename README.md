@@ -967,8 +967,13 @@ secret `RELEASE_APP_PRIVATE_KEY`, so a rotation or a revocation has to account f
 
 | Branch | Purpose |
 |--------|---------|
-| `develop` | Integration branch. All work lands here, direct pushes allowed |
-| `main` | Release. Reached only through a promotion pull request merged as the release bot, by the `release` workflow or `npm run bot -- release`; tags on `main` publish |
+| `develop` | Integration branch. All work lands here. It is pushed only by the release bot, with `npm run bot -- push <sha>` |
+| `main` | Release. Reached only through a promotion pull request merged by the release bot, with `npm run bot -- release`; the `v<version>` tags on it publish |
+
+Who writes the two branches is the rule of this repository, kept by using the
+commands in [Promoting and tagging](#promoting-and-tagging); no branch setting
+enforces it. No command there uses a personal login. (`main` does also require a
+pull request and passing checks, with no bypass actors.)
 
 ## Commit identity
 
@@ -1074,19 +1079,112 @@ none of it.
 
 ### Promoting and tagging
 
-`main` requires a pull request and passing checks, with no bypass actors. It is
-reached only through a promotion pull request opened and merged as the
-`cogdepot-bot` GitHub App, so the public release trail is not a personal account:
-by the `release` workflow, or from the operator's machine by
-`npm run bot -- release <version> <sha>`, which promotes that one commit and tags
-it. That also matters mechanically: a tag pushed with the built-in `GITHUB_TOKEN`
-would not trigger the publish workflow, while an App installation token does.
+A release is five steps, run from the operator's machine as the `cogdepot-bot`
+GitHub App and never under a personal login, so the public release trail is not a
+personal account. That also matters mechanically: the production job of `deploy.yml`
+runs only when the bot started its run, and a push, a merge or a tag made with a
+workflow's built-in `GITHUB_TOKEN` would not start the workflows it should, while an
+App installation token does. So the pull request checks, `publish.yml` and
+`deploy.yml` run from the bot's own push, merge and tags. `main` requires a pull
+request and passing checks, with no bypass actors.
 
-```bash
-gh workflow run release.yml --repo cogdepot/mcp-server -f version=1.0.0
-```
+**What it needs first.** The encrypted key file described under [Keys, and where
+they live](#keys-and-where-they-live), on the Windows machine the commands run
+from, and an App that holds the permissions the commands ask for: contents, pull
+requests, workflows and actions write, between them. Each command mints a
+short-lived token for this one repository with only what it needs. Step 5 also
+needs the repository settings under [Deploying the remote
+server](#deploying-the-remote-server), in the order given there: the tag ruleset has
+to cover `production/v*`, then `production` has to admit the `production/v*` tags and
+stop admitting `v*`, and only then can the reviewer come off `production`. Until
+`production` admits the `production/v*` tags, it refuses the job step 5 starts, and
+while `production` keeps a reviewer, that job waits for the reviewer's approval.
 
-Omit `version` to promote without tagging.
+1. **Write the entry, bump, commit.** Turn the heading of the section at the top of
+   CHANGELOG.md, which collects the changes since the last release, into the level 2
+   heading `## <version> - <date>` (the commands look for a level 2 heading whose
+   first word is the version), so that every heading under it, a "Release order"
+   heading included, stays in the version's section. Run
+   `npm run bump -- patch` (see [Bumping the version](#bumping-the-version)) and
+   `npm run verify:local`, and commit on `develop` with the identity under
+   [Commit identity](#commit-identity). Before step 3, [tell the cogDepot
+   repository](#tell-the-cogdepot-repository-before-you-publish).
+2. **`npm run bot -- push <sha>`**, where `<sha>` is the 40-character sha of your
+   local `develop` (`git rev-parse develop`). It pushes exactly that commit to
+   `develop` on GitHub and never forces. It refuses unless the sha is the local
+   `develop`, it contains the remote `develop` (which it fetches first), `origin` is
+   this repository over https at both its fetch and its push address, and no http
+   `extraHeader` is configured. The commit has to be in your local clone, and keeps
+   the authorship it was made with. It prints `pushed <sha>`, or says there is
+   nothing to push when `develop` on GitHub is already that sha.
+3. **`npm run bot -- release <version> <sha>`**, with the same sha. It refuses unless
+   the version is MAJOR.MINOR.PATCH, is the one in `package.json` at that sha, has no
+   tag, and has no higher version tagged (an older commit is never tagged over a
+   newer one); unless the sha is the current `develop` on GitHub, when it is not
+   merged yet (a sha already merged carries on from the merge); and unless
+   CHANGELOG.md at that sha has a level 2 heading for the version. It then opens
+   the promotion pull request from `develop` to `main` (or reuses the open one),
+   waits up to ten minutes for the `verify`, `verify-authorship` and
+   `verify-publishable` runs of that pull request to succeed for that sha, merges
+   with a merge commit that names the sha (GitHub refuses if `develop` moved), and
+   tags `v<version>` on the merge commit, only if its tree is the sha's tree. **It
+   prints the merge commit's sha in full, and that sha, not `develop`'s, is what the
+   next step takes.** The tag starts `publish.yml` and the staging job of
+   `deploy.yml`.
+4. **Check staging.** Wait for the `deploy.yml` run of `v<version>` to be green and
+   for `publish.yml` to have put the version on npm and in the registry (see
+   [Deploying the remote server](#deploying-the-remote-server)).
+5. **`npm run bot -- production <version> <merge sha>`**, with the sha step 3
+   printed. It refuses unless `v<version>` exists at that sha, the newest
+   `deploy.yml` run of that tag has succeeded (a run started by hand from the tag
+   counts, and the newest decides), CHANGELOG.md at that sha has the heading, and
+   `production/v<version>` does not exist; it never moves or deletes a tag. It then
+   creates `production/v<version>` at that commit, waits up to two minutes for the
+   deploy run that tag starts, and prints its id and address. It does not wait for
+   the deploy to finish: the release is finished when that run is green.
+   `deploy.yml` checks the release against staging again before it holds a
+   credential.
+
+**A release can be held until something else is live.** If the version's own
+section of CHANGELOG.md has a heading whose title starts with "Release order" (at
+any level below the version's, in any case), the release depends on something that
+has to be live first, and `release` and `production` refuse it until
+`--release-order-done` is given, before or after the two arguments. It is given
+once per stage: to `release` when that something is live on staging, and to
+`production` when it is live on production, since a yes for staging does not cover
+production. The option with no such heading is refused too, so that it never means
+nothing. The next release
+carries one: the change that signs ChatGPT in as its own client must not be
+released, on either stage, before cogDepot's Terraform apply and cogDepot's API
+deploy are live on that stage (see the paragraph "Release order for ChatGPT's own
+client, on each stage" under [Deploying the remote
+server](#deploying-the-remote-server)). When the version is bumped, the "Release
+order" heading has to stay in that version's section, or nothing stops the release.
+In Windows PowerShell 5.1 with npm 10.9.2, `npm run bot -- release <version> <sha>
+--release-order-done` loses the option: PowerShell's npm wrapper swallows the `--`
+and npm then takes the option as its own setting, so the command refuses as if it
+had not been given, which fails safe. Type `npm.cmd run bot -- ...` instead, which
+keeps it. The positional arguments arrive either way. (The same goes for
+`--wait-minutes` of `verify:published`, below.)
+
+**When something fails.** Every command exits `0` when it did what it was asked,
+`1` when it refused or failed (it says why; each reads and checks everything before
+its first write, and `release` goes on to open its pull request before it waits for
+the checks), and `2` when it could not check or does not know the outcome: a wait
+ran out, there were more tags than it reads, the fetch or the push of `push` timed
+out, the call that merges, tags or re-runs got no answer, a server error or an
+answer it could not read, or `production` made its tag and did not see its run. Any
+other failure, a read from GitHub that failed included, is a `1`. Read the message.
+The same command can be run again, and carries on from what exists: `release`
+reuses an open pull request, does not merge a merged one twice and makes a missing
+tag, and `production` says an existing tag already exists, and where. The exception
+is a `production` message that says the tag IS made: look at the Actions page for
+its run instead of running it again. For a run that failed, see `retry`, below.
+
+The `release` workflow, `release.yml`, is the previous path: it merges and tags
+without this tool's checks of the version, the sha and CHANGELOG.md, the "Release
+order" hold included. It is kept until this tool has made its first release, and
+will be removed.
 
 `publish.yml` will not publish against a production API that does not
 understand what the package sends. It runs `route-ready:prod` after the drift
@@ -1142,38 +1240,50 @@ the registry entry of a release npm may well serve waiting on a manual re-run. A
 warning is a prompt to run `npm run verify:published -- <version>` by hand once npm
 serves it.
 
-**To re-run a publish for a tag that is already cut**, dispatch `publish.yml`
-from the tag. A re-run is no longer how a release gets past npm's propagation delay,
-which the read-back now waits out itself; it is the way back from a failure after
-`npm publish`, such as a registry step that did not succeed:
+**To re-run a failed publish or deploy for a tag that is already cut**, run
+`npm run bot -- retry <run id>`, with the id from the run's address on the Actions
+page (`.../actions/runs/<run id>`). It re-runs the failed jobs of that run as the
+bot, so no personal login is involved, and it makes that one call and does not wait
+for the result. A re-run is no longer how a release gets past npm's propagation
+delay, which the read-back now waits out itself; it is the way back from a failure
+after `npm publish`, such as a registry step that did not succeed, or from a failed
+deploy. It refuses unless the run is of this repository's own code, from
+`publish.yml` or `deploy.yml`, started by a push or by hand, on `v<x.y.z>` (or on
+`production/v<x.y.z>` for `deploy.yml`), with that tag at the commit the run used;
+unless it finished and failed, timed out or was cancelled; and unless it first
+started at most 30 days ago, which is as long as GitHub allows a re-run, so that
+after that the remedy is a new patch version. It also refuses when a higher version
+of the same kind is tagged (`v*` for a release run, `production/v*` for a production
+run), because a retried publish would make an older version npm's latest again, and
+a retried deploy would put an older version on a stage. A failed deploy of a
+`production/v<x.y.z>` tag can only be re-run this way, since its production job runs
+only when the bot started the run.
 
-```bash
-gh workflow run publish.yml --repo cogdepot/mcp-server --ref v0.8.1
-```
-
-Run it from the tag, never a branch: every step derives the version by stripping
-`refs/tags/v` off `GITHUB_REF`, and a branch ref is refused up front rather than
-carrying `refs/heads/main` into the version checks. `npm publish` is skipped when
-npm already serves that version, so the steps after it - `verify:published` and
-the registry publish - are reachable on a re-run. The skip is safe because
+On a re-run of a publish, `npm publish` is skipped when npm already serves that
+version, so the steps after it - `verify:published` and the registry publish - are
+reachable. The skip is safe because
 `verify:published` still inspects the tarball npm actually serves; nothing takes
 "already published" on trust. The one gap is its exit `2`: if npm is not seen
 serving the version within the wait, the registry publish runs on a warning with
 nothing inspected.
 
-This exists because 0.8.0 needed it and did not have it, and it is the exception
-rather than a step of a normal release. Three seconds after a correct publish,
-`verify:published` failed: run from the checkout, its exact spec could not resolve
-(see above), and its old `@latest` fallback answered with 0.7.0, which npm had not
-yet moved off. The registry steps skipped, and every re-run then
-failed earlier still - on `npm publish`, for a version npm already had. The npm
-release was fine; the registry entry was stranded, and no amount of re-running
-could reach it.
+A hand-started run of `publish.yml` exists because 0.8.0 needed a way back and did
+not have one, and a re-run is the exception rather than a step of a normal release.
+Three seconds after a correct publish, `verify:published` failed: run from the
+checkout, its exact spec could not resolve (see above), and its old `@latest`
+fallback answered with 0.7.0, which npm had not yet moved off. The registry steps
+skipped, and every re-run then failed earlier still - on `npm publish`, for a
+version npm already had. The npm release was fine; the registry entry was
+stranded, and no amount of re-running could reach it.
 
-**0.8.1 is the earliest tag this works on.** `workflow_dispatch` runs the
-workflow file at the ref you name, so a tag cut before the hatch existed does
-not have it - dispatching `--ref v0.8.0` does nothing, which is exactly why
+**0.8.1 is the earliest tag a hand-started run works on.** `workflow_dispatch`
+runs the workflow file at the ref you name, so a tag cut before the hatch existed
+does not have it - dispatching `--ref v0.8.0` does nothing, which is exactly why
 0.8.0's registry entry had to wait for the next release rather than a re-run.
+`retry` re-runs a run that already exists, with the workflow file that run used, so
+it is no way back for those tags either: a publish run from before 0.8.1 has no skip
+for a version npm already serves and fails on `npm publish` again, and `retry`
+refuses a run once a higher version is tagged or 30 days after it started.
 
 The gate exists because the package points at production by default while the
 live write check refuses production, so nothing else looks there. When
