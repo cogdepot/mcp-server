@@ -622,10 +622,16 @@ callback) have their own 10 rps buckets.
 
 ### Deploying the remote server
 
-**`deploy.yml` does it, from the same `v*` tag that publishes the package.** It
-builds the bundle, updates the staging stack, asserts the deployed server answers
-with that tag, and only then does the same for production. A deploy that applies
-but does not change the running build fails the release rather than passing it.
+**`deploy.yml` does it, from two tags.** The release tag `v<version>`, which also
+publishes the package, deploys staging: the job builds the bundle, updates the
+staging stack and asserts the deployed server answers with that tag. Production has
+a tag of its own, `production/v<version>`, created at the same commit once staging
+has been checked. Its job begins by refusing unless `v<version>` exists at that
+commit and staging answers with that version, and then does the same for
+production. A deploy that applies but does not change the running build fails
+rather than passing. Only the release bot creates either tag
+(`npm run bot -- release` makes the first and `npm run bot -- production` the
+second), and the settings below have to make it the only one that can.
 
 It was manual through 0.5.0 and automated from 0.5.1, and forgetting it is how
 the hosted server silently fell behind the published package: it served 0.3.0
@@ -639,11 +645,28 @@ environment of the same name, defined in the cogDepot repository's
 variables `MCP_DEPLOY_ROLE_STAGING` and `MCP_DEPLOY_ROLE_PRODUCTION` rather than
 written into the workflow, because it carries the AWS account id and this
 repository is public. The sub is pinned to `environment:<stage>` with no
-wildcards, so those environments' protection rules are the gate. Both admit `v*`
-tags only. **`production` additionally requires a reviewer**, so a tagged release
-publishes to npm and deploys staging on its own, then waits for an approval
-before production. A release is not finished when the tag lands; it is finished
-when that approval is given.
+wildcards, so those environments' protection rules are the gate. Each environment
+has to admit the tags its job runs on and no others: `staging` the `v*` tags and
+`production` the `production/v*` tags. Production is meant to run with no reviewer.
+What stands in its place is that only the release bot can create the tag (the
+repository ruleset that guards `v*` tags has to cover `production/v*` too), that the
+production job runs only when the bot started the run, so that nobody can redeploy
+an older version by re-running its run, and that the job's first step checks the
+release against staging. Those settings come in this order: the ruleset covers
+`production/v*` first, then `production` admits the `production/v*` tags and stops
+admitting `v*`, and only then does the reviewer come off `production`. With no
+reviewer, a `production/v*` tag the ruleset does not cover would run whatever
+workflow file its pusher wrote, with the production role, and a `production` that
+still admits `v*` would let a re-run of an older release's run, whose workflow has
+no actor condition, deploy that release. Until `production` admits
+`production/v*`, it refuses a production tag's job, and
+`npm run bot -- retry <run id>` re-runs that job once it does. A release whose
+commit predates production tags is not deployed by one at all: its `deploy.yml`
+listens for `v*` only, so the tag starts no run, and that release reaches
+production through its own `v*` run while `production` still admits `v*`, or by
+hand. A release is not finished when `v<version>` lands, which publishes the
+package and deploys staging; it is finished when the run of
+`production/v<version>` is green.
 
 **A deploy that adds an API Gateway access log needs the deploy role's CloudWatch
 Logs permissions in place first.** 0.8.2 added an access-log group to the MCP HTTP
@@ -656,7 +679,8 @@ closed on any missing member, even ones it never uses, so the stage refused to
 enable logging although the account holds no Logs resource policy. Grant
 create/delete/tag/retention on the access-log group ARN plus those two, matching
 the main API stack role, before shipping a template that adds an access log.
-Staging fails first, so production is never reached on this failure.
+Production is never reached on this failure either: the production tag is only
+accepted when staging already serves that version.
 
 **The staging function attaches a policy that `iam_mcp.tf` owns.** Staging reads
 its stage key from SSM (see [Environment variables](#environment-variables)), so
@@ -708,7 +732,9 @@ across the cogDepot repository and this one, and the order matters:
    parameters, the secret's read policy, the permissions-boundary allowance, and
    the deploy role's permission to attach that policy and to read the id.
 2. The cogDepot API deploy, so the API accepts tokens issued to the new client.
-3. This server's release.
+3. This server's release on that stage: the release tag `v<version>` for staging,
+   and `production/v<version>` for production. Steps 1 and 2 on production must be
+   done before the production tag is created.
 
 Out of order: this server's release before the apply leaves the id unset, so
 ChatGPT cannot sign in or refresh (`400 unauthorized_client`) until a deploy after
@@ -734,8 +760,11 @@ That is safe because the switch only attaches the read policy and names the
 parameter: relay mode stays off unless the function also has a public client id
 and reads a real key. The manual deploy below sets it the same way.
 
-**To deploy by hand** - a first-time stack, or a release whose deploy job failed
-- the same three steps run locally. Check what is live first:
+**To deploy by hand** - a first-time stack, or a release whose deploy job failed and
+could not be re-run (`npm run bot -- retry <run id>` re-runs the failed jobs of a
+failed deploy as the bot, for 30 days after the run started, and a production
+re-run fails again once staging serves a later release) - the same three steps run
+locally. Check what is live first:
 
 ```bash
 curl -s -X POST https://mcp.cogdepot.com -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0"}}}'

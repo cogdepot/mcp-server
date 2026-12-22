@@ -20,6 +20,11 @@
  * Every read comes before the one write, so a refusal changes nothing on GitHub. It
  * does not wait for the result of the re-run.
  *
+ * A re-run made here is made by the bot, which is what deploy.yml's production job
+ * needs: it runs only when the bot started the run, so a production deploy cannot be
+ * repeated by anyone else. Its first step still asks staging, so a production re-run
+ * fails again once staging serves a later release.
+ *
  * Exit codes: 0 re-run started; 1 refused or failed; 2 the call got no answer, a
  * server error or a success it could not read, or the tags were too many to read, so
  * what it did is not known.

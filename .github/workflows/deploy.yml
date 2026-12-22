@@ -1,6 +1,7 @@
 name: deploy
 
-# Deploys the hosted MCP server from the same tag that publishes the package.
+# Deploys the hosted MCP server: staging from the release tag, production from a
+# tag of its own.
 #
 # WHY THIS EXISTS: it did not, and that was the bug. publish.yml shipped npm and
 # the registry entry from a `v*` tag while the Lambda was updated by hand, so the
@@ -9,8 +10,38 @@ name: deploy
 # reached the connector users who read them, and nothing anywhere went red.
 #
 # `npm run drift` now warns when the deployed version trails the published one.
-# That is the backstop. This is the fix: tagging is the single action, and a
-# release that cannot deploy fails loudly instead of quietly staying behind.
+# That is the backstop. This is the fix: each stage deploys from a tag, and a
+# deploy that cannot happen fails loudly instead of quietly staying behind.
+#
+# TWO TAGS, TWO STAGES:
+#   `v<MAJOR.MINOR.PATCH>` is the release. publish.yml publishes it, and the
+#   staging job here deploys it to staging.
+#   `production/v<MAJOR.MINOR.PATCH>` is the decision to deploy that release to
+#   production, made once staging has been seen to serve it. The production job
+#   runs only on it, and does not wait on the staging job: its first step asks
+#   staging itself, so a production deploy rests on what staging serves now and
+#   not on whichever run happened to come first.
+#   Both patterns are listed under `on:` because in a tag filter `*` does not
+#   match `/`: `v*` does not catch `production/v1.2.3`, and `production/v*` does
+#   not catch `v1.2.3`. publish.yml listens for `v*` only, so a production tag
+#   publishes nothing.
+#
+# WHO CAN DEPLOY PRODUCTION, which is the gate in place of a reviewer's approval:
+#   1. Only the cogdepot-bot App must be able to create the tag. The repository
+#      ruleset "release tags: bot only" blocks creating, moving or deleting a `v*`
+#      tag for everyone else (it has existed since 2026-09-14), and it has to cover
+#      `production/v*` in the same way, so that a stolen push credential cannot
+#      cut a tag or repoint an existing one at other code.
+#   2. The production job runs only when `github.triggering_actor` is
+#      `cogdepot-bot[bot]`, so nobody else can redeploy an older version by
+#      re-running its run. That condition can be trusted here for one reason: the
+#      workflow file that runs is the one in the tag, and only the bot can create
+#      the tag once the ruleset covers `production/v*` as item 1 requires.
+#   3. The job's first step refuses a tag that does not name a release staging
+#      already serves: the version must be MAJOR.MINOR.PATCH, `v<version>` must
+#      exist at the same commit, and staging must answer with that version. It
+#      runs before the AWS credentials, so a refused tag builds nothing and holds
+#      no role.
 #
 # PREREQUISITE, which this workflow cannot create:
 #   An OIDC deploy role per stage, trusting this repository's GitHub environment
@@ -21,26 +52,30 @@ name: deploy
 #
 #   The sub is pinned to `environment:<stage>` with no wildcards, so the
 #   environment's protection rules are the gate that stops an arbitrary ref from
-#   claiming it. Both admit `v*` tags only, and production additionally requires
-#   a reviewer - so the production job pauses for approval and does not deploy on
-#   the tag alone. An unprotected environment would make the pinning decorative.
+#   claiming it. Each environment has to admit the tags its job runs on and no
+#   others: `staging` the `v*` tags, `production` the `production/v*` tags.
+#   An unprotected environment would make the pinning decorative.
 #
-#   The `v*` tag itself is guarded too: the repository ruleset "release tags:
-#   bot only" (2026-09-14) blocks creating, moving or deleting a `v*` tag for
-#   everyone except the cogdepot-bot App that release.yml runs as, so a stolen
-#   push credential cannot cut a tag or repoint an existing one at other code.
+#   Those settings come in this order: the ruleset covers `production/v*` first,
+#   then `production` admits the `production/v*` tags and stops admitting `v*`,
+#   and only then does the reviewer come off `production`. With no reviewer, a
+#   `production/v*` tag the ruleset does not cover would run whatever workflow
+#   file its pusher wrote with the production role, and a `production` that still
+#   admits `v*` would let a re-run of an older release's run, whose file has no
+#   actor condition, deploy that release.
 #
 #   Every action is pinned to a full commit SHA, with the release it came from
 #   in a trailing comment. A tag like `@v5` can be moved by whoever controls the
 #   action's repository, and this job holds the AWS deploy role. Bump by
 #   resolving the new release's commit, never by writing a tag back in.
 #
-# Independent of publish.yml on purpose. Both fire on the tag, neither blocks the
-# other, and a missing role fails the deploy without also failing the publish.
+# Independent of publish.yml on purpose. Both fire on the release tag, neither
+# blocks the other, and a missing role fails the deploy without also failing the
+# publish.
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "production/v*"]
   # Re-run a deploy for a tag that is already cut. The README names two cases and
   # both are real: a first-time stack, and a release whose deploy job failed after
   # publish.yml had already put the version on npm. Without this the only ways
@@ -49,8 +84,12 @@ on:
   # changes no code.
   #
   # Run it FROM THE TAG, not from a branch. Every step reads the version out of
-  # GITHUB_REF, and the environments only admit `v*` tags, so a branch run is
-  # refused rather than deploying something mislabelled.
+  # GITHUB_REF. A hand-started run from a `v*` tag deploys staging only. From a
+  # `production/v*` tag it deploys nothing unless the bot started it, because of
+  # the triggering actor condition on the production job. From a branch both jobs
+  # are skipped by their ref conditions, rather than deploying something
+  # mislabelled. The way to repeat a failed production deploy is
+  # `npm run bot -- retry <run id>`, which re-runs it as the bot.
   workflow_dispatch:
 
 permissions:
@@ -59,6 +98,10 @@ permissions:
 
 jobs:
   staging:
+    # The release tag only. `startsWith` rather than a pattern: it is the same test
+    # whether the run came from the push or was started by hand, and a run from a
+    # branch, or from a production tag, is skipped.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     # Pins the OIDC sub. The role's trust policy names this environment.
     environment: staging
@@ -169,7 +212,10 @@ jobs:
           node scripts/assert-deployed-version.mjs "$MCP_URL" "${GITHUB_REF#refs/tags/v}"
 
   production:
-    needs: staging
+    # The production tag only, and only when the bot started the run (see the header).
+    # It does not wait on the staging job, which does not run for this tag: the first
+    # step asks staging itself.
+    if: startsWith(github.ref, 'refs/tags/production/v') && github.triggering_actor == 'cogdepot-bot[bot]'
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -179,6 +225,51 @@ jobs:
         with:
           node-version: "22"
           cache: npm
+
+      - name: The tag must name a release staging already serves
+        # Before the credentials, and before `npm ci`: a tag that is refused builds
+        # nothing and holds no role. It needs node and git only (the assertion script
+        # has no npm dependency).
+        #
+        # The version comes out of GITHUB_REF as the environment gives it, never out
+        # of an expression pasted into the script, and must be exactly
+        # MAJOR.MINOR.PATCH with no leading zeros. checkout fetched only the tag this
+        # run is on, so the release tag is asked of the remote: its peeled form
+        # (`^{}`, the commit an annotated tag points at) wins when there is one, and
+        # it must be this commit. A remote that cannot be asked fails the step; it is
+        # never read as the tag being missing.
+        env:
+          MCP_URL: https://staging.mcp.cogdepot.com
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/production/v*) ;;
+            *) echo "::error::this job deploys from a production/v<version> tag only"; exit 1 ;;
+          esac
+          VERSION="${GITHUB_REF#refs/tags/production/v}"
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::the production tag must be production/v<MAJOR.MINOR.PATCH>, with no leading zeros and nothing after it"
+            exit 1
+          fi
+
+          HEAD_SHA=$(git rev-parse HEAD)
+          LISTING=$(git ls-remote origin "refs/tags/v$VERSION" "refs/tags/v$VERSION^{}") || {
+            echo "::error::could not ask the remote for the release tag v$VERSION"
+            exit 1
+          }
+          DIRECT=$(printf '%s\n' "$LISTING" | awk -v ref="refs/tags/v$VERSION" '$2 == ref { print $1 }')
+          PEELED=$(printf '%s\n' "$LISTING" | awk -v ref="refs/tags/v$VERSION^{}" '$2 == ref { print $1 }')
+          RELEASE_SHA="${PEELED:-$DIRECT}"
+          if [ -z "$RELEASE_SHA" ]; then
+            echo "::error::the release tag v$VERSION does not exist, so there is no release to deploy"
+            exit 1
+          fi
+          if [ "$RELEASE_SHA" != "$HEAD_SHA" ]; then
+            echo "::error::the release tag v$VERSION is a different commit than this production tag"
+            exit 1
+          fi
+
+          node scripts/assert-deployed-version.mjs "$MCP_URL" "$VERSION"
 
       - run: npm ci
       - run: npm run build:lambda
@@ -268,4 +359,4 @@ jobs:
           MCP_URL: https://mcp.cogdepot.com
         run: |
           set -euo pipefail
-          node scripts/assert-deployed-version.mjs "$MCP_URL" "${GITHUB_REF#refs/tags/v}"
+          node scripts/assert-deployed-version.mjs "$MCP_URL" "${GITHUB_REF#refs/tags/production/v}"

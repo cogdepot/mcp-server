@@ -25,6 +25,12 @@
  *
  * Every read comes before the one write, so a refusal changes nothing on GitHub.
  *
+ * deploy.yml checks part of that ground again on its own: its production job runs only
+ * for a `production/v<version>` tag and only when the bot started the run, and its first
+ * step refuses unless `v<version>` is at the same commit and staging answers with that
+ * version. This verb refuses earlier, with a message, and is the only check of the
+ * CHANGELOG heading and the "Release order" hold.
+ *
  * Exit codes: 0 tagged and the run seen; 1 refused or failed; 2 could not check: the
  * tag call got no answer or a server error, so it is not known whether it was made;
  * or GitHub answered that it was made and the answer could not be read; or it was

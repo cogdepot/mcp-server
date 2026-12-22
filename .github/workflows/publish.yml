@@ -30,8 +30,9 @@ on:
   #
   # Run it FROM THE TAG, not from a branch. Every step reads the version out of
   # GITHUB_REF, and the guard below refuses a ref that is not a v* tag rather
-  # than publishing something mislabelled - publish.yml has no environment to
-  # refuse it the way deploy.yml's does.
+  # than publishing something mislabelled - publish.yml has no environment and no
+  # job condition to refuse it the way deploy.yml's environments and ref conditions
+  # do.
   workflow_dispatch:
 
 permissions:

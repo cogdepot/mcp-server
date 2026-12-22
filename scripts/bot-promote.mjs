@@ -414,9 +414,7 @@ async function promote({ parsed, github, now, sleep, boundMs, intervalMs, out })
   out(`bot: released ${version}.`);
   out(`  tag:           ${tag}`);
   out(`  merge commit:  ${mergeSha}`);
-  out(
-    `  next:          check staging, then run \`npm run bot -- production ${version} ${mergeSha}\` (until deploy.yml deploys on a production/v* tag, that command starts nothing: deploy production the way you did before instead)`,
-  );
+  out(`  next:          check staging, then run \`npm run bot -- production ${version} ${mergeSha}\``);
   return EXIT_DONE;
 }
 

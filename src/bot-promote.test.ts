@@ -806,10 +806,10 @@ describe("bot release, when everything is in order", () => {
     expect(has(result.printed, world.world.main)).toBe(true);
     expect(has(result.printed, "check staging")).toBe(true);
     expect(has(result.printed, `npm run bot -- production 0.12.0 ${world.world.main}`)).toBe(true);
-    // It names the command, and says that until deploy.yml deploys on its tag the
-    // command starts nothing, so production is deployed the way it was before.
+    // It names the command and nothing about when the command came to exist or what
+    // it needs: the command checks that itself.
     expect(result.out.find((line) => line.includes("next:"))).toBe(
-      `  next:          check staging, then run \`npm run bot -- production 0.12.0 ${world.world.main}\` (until deploy.yml deploys on a production/v* tag, that command starts nothing: deploy production the way you did before instead)`,
+      `  next:          check staging, then run \`npm run bot -- production 0.12.0 ${world.world.main}\``,
     );
   });
 

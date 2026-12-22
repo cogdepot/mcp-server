@@ -1,13 +1,18 @@
 /**
- * Fails unless the deployed server answers with the version it was just given.
+ * Fails unless the server at a URL answers with the version it was given.
  *
  *   node scripts/assert-deployed-version.mjs https://mcp.cogdepot.com 0.5.0
  *
- * Run by deploy.yml immediately after `cloudformation deploy` returns. That
- * command returning success means CloudFormation applied the change set, which
- * is not the same claim as "the running server is now this build" - the whole
- * failure this repository is closing is a deployment that everybody believed
- * had happened.
+ * Run by deploy.yml in two places, for one question - "is this version what that
+ * server is serving?":
+ *
+ *   - Immediately after `cloudformation deploy` returns, against the stage just
+ *     deployed. That command returning success means CloudFormation applied the
+ *     change set, which is not the same claim as "the running server is now this
+ *     build" - the whole failure this repository is closing is a deployment that
+ *     everybody believed had happened.
+ *   - As the first step of the production job, against staging, before anything is
+ *     deployed. Production is only deployed for a release staging already serves.
  *
  * Retries, because the assertion races real propagation: a function update
  * settles in seconds but not instantly, and API Gateway can serve one more
@@ -47,9 +52,9 @@ console.error("");
 console.error(`deploy: ${url} never answered with ${expected}.`);
 console.error(
   seen === null
-    ? "It could not be reached at all. The stack updated but the endpoint is not serving."
-    : `It is still serving ${seen}. The stack updated but the running build did not change.`,
+    ? "It gave no version: it could not be reached, or did not answer with one. After a deploy, the stack may have updated while the endpoint is not serving."
+    : `It is still serving ${seen}. After a deploy, the stack may have updated while the running build did not change; before a deploy, this release is not what that server runs.`,
 );
-console.error("Do NOT treat this release as deployed. The published package is ahead of the");
-console.error("hosted server, which is exactly the drift this check exists to catch.");
+console.error("Do NOT treat this release as deployed there. After a deploy, the published package is");
+console.error("ahead of the hosted server, which is exactly the drift this check exists to catch.");
 process.exit(1);
