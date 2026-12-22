@@ -51,7 +51,7 @@ export const TOKEN_USERNAME = "x-access-token";
 /** Exit codes for the whole release tool. */
 export const EXIT_DONE = 0;
 export const EXIT_FAILED = 1;
-/** A bound passed, so nothing was proven either way. */
+/** Could not check: a bound passed, or whether a write happened is unknown. The message says what is known. */
 export const EXIT_UNCHECKED = 2;
 
 export const LOCAL_TIMEOUT_MS = 30_000;

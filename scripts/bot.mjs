@@ -9,8 +9,9 @@
  * this file.
  *
  * Exit codes, for every verb: 0 done, 1 refused or failed, 2 could not check (a
- * bound passed, or a merge got no answer so whether it happened is unknown:
- * nothing was proven either way).
+ * bound passed, or whether a write happened is unknown). The message says what is
+ * known: after `production`, a 2 can also mean its tag IS made and only the deploy
+ * run that tag started was not seen.
  */
 
 import { realpathSync } from "node:fs";
@@ -18,6 +19,7 @@ import { win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { EXIT_FAILED } from "./bot-git.mjs";
+import { PRODUCTION_USAGE, runProduction } from "./bot-production.mjs";
 import { RELEASE_USAGE, runRelease } from "./bot-promote.mjs";
 import { PUSH_USAGE, runPush } from "./bot-push.mjs";
 
@@ -25,6 +27,7 @@ import { PUSH_USAGE, runPush } from "./bot-push.mjs";
 export const VERBS = Object.freeze({
   push: Object.freeze({ usage: PUSH_USAGE, run: runPush }),
   release: Object.freeze({ usage: RELEASE_USAGE, run: runRelease }),
+  production: Object.freeze({ usage: PRODUCTION_USAGE, run: runProduction }),
 });
 
 export function usageText() {

@@ -172,6 +172,34 @@ describe("the section for a version", () => {
     ]);
   });
 
+  it.each(["# 0.12.0", "### 0.12.0", "#### 0.12.0", "##### 0.12.0", "###### 0.12.0"])(
+    "is only a level 2 heading: %s does not stand in for it",
+    (heading) => {
+      expect(findVersionSection(`## 0.11.0 - x\n\n${heading} - quoted\n\n#### Release order\n`, "0.12.0")).toBeUndefined();
+    },
+  );
+
+  it("is the real level 2 heading even when a deeper one for the same version comes first", () => {
+    const text = [
+      "## 0.11.0 - 2026-12-20",
+      "",
+      "### 0.12.0 - a note about the next release",
+      "",
+      "#### Release order",
+      "",
+      "## 0.12.0 - 2026-12-22",
+      "",
+      "### Added",
+      "",
+    ].join("\n");
+
+    const section = findVersionSection(text, "0.12.0");
+
+    expect(section?.title).toBe("0.12.0 - 2026-12-22");
+    expect(section?.headings.map((heading) => heading.title)).toEqual(["Added"]);
+    expect(releaseOrderHeading(section)).toBeUndefined();
+  });
+
   it("is the first one when the version is there twice", () => {
     const twice = "## 1.0.0 - first\n### One\n## 1.0.0 - second\n### Two\n";
 

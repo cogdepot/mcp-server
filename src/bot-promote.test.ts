@@ -137,6 +137,14 @@ function createWorld(version = "0.12.0") {
     mergeParents: undefined as string[] | undefined,
     mergeMerged: true,
     nextPull: 41,
+    // When set, the merge happens and then GitHub answers with this status instead of the merge.
+    mergeAnswerStatus: undefined as number | undefined,
+    // How many tags one page of the tag list holds; undefined sends the whole list on page 1 and nothing after.
+    tagPageSize: undefined as number | undefined,
+    // An API that ignores the page asked for, and sends the same list every time.
+    tagsIgnorePage: false,
+    // An API whose list never ends: every page brings a tag not seen before.
+    endlessTags: false,
     intercept: undefined as undefined | ((request: Request) => Response | Error | undefined),
     // Answer every run, whatever the query asked for, so that the verb's own filter is what is tested.
     runsUnfiltered: false,
@@ -180,6 +188,20 @@ function createWorld(version = "0.12.0") {
     if (method === "GET" && (match = path.match(/^\/git\/ref\/tags\/(.+)$/))) {
       const tag = world.tags[match[1] ?? ""];
       return tag === undefined ? respond(404) : respond(200, { object: { type: tag.type, sha: tag.sha } });
+    }
+    if (method === "GET" && path === "/git/matching-refs/tags/v") {
+      const page = Number(request.query.get("page") ?? "1");
+      if (world.endlessTags) return respond(200, [{ ref: `refs/tags/v0.0.${page}`, object: { type: "commit", sha: newSha() } }]);
+      // As GitHub orders it: as text, so v0.9.1 comes after v0.10.0.
+      const names = Object.keys(world.tags)
+        .filter((name) => name.startsWith("v"))
+        .sort();
+      const size = world.tagPageSize;
+      const slice = world.tagsIgnorePage ? names : size === undefined ? (page === 1 ? names : []) : names.slice((page - 1) * size, page * size);
+      return respond(
+        200,
+        slice.map((name) => ({ ref: `refs/tags/${name}`, object: { type: world.tags[name]?.type, sha: world.tags[name]?.sha } })),
+      );
     }
     if (method === "GET" && (match = path.match(/^\/git\/tags\/([0-9a-f]+)$/))) {
       const target = world.annotated[match[1] ?? ""];
@@ -239,6 +261,8 @@ function createWorld(version = "0.12.0") {
       pull.state = "closed";
       pull.merged_at = "2026-12-22T11:00:00Z";
       pull.merge_commit_sha = mergeSha;
+      // The merge is done either way; only the answer to it can be lost or be a server error.
+      if (world.mergeAnswerStatus !== undefined) return respond(world.mergeAnswerStatus);
       return respond(200, { sha: mergeSha, merged: true });
     }
     if (method === "POST" && path === "/git/refs") {
@@ -483,9 +507,11 @@ describe("bot release refuses, and writes nothing,", () => {
     const result = await release(world, argsFor(world));
 
     expectRefused(result, world, "has no heading for 0.12.0");
+    expect(has(result.err.join("\n"), 'at level 2, as in "## 0.12.0"')).toBe(true);
   });
 
   it.each([
+    ["a heading that is not at level 2", "### 0.12.0 - x\n"],
     ["only a longer version", "## 0.12.01 - x\n"],
     ["only a shorter one", "## 0.1.2 - x\n"],
     ["only a prerelease of it", "## 0.12.0-rc.1 - x\n"],
@@ -511,6 +537,130 @@ describe("bot release refuses, and writes nothing,", () => {
     // The commit exists (package.json was read at it), so only the file is missing.
     expectRefused(result, world, "CHANGELOG.md was not found at that sha, so it has no entry for 0.12.0");
     expect(has(result.err.join("\n"), "not a commit")).toBe(false);
+  });
+});
+
+describe("bot release and a version that is already tagged higher", () => {
+  const tagAt = (world: World, name: string) => {
+    world.world.tags[name] = { type: "commit", sha: newSha() };
+  };
+
+  it("refuses to tag an older version over a newer one, naming the higher tag and saying nothing was changed", async () => {
+    const world = createWorld("0.12.0");
+    tagAt(world, "v0.13.0");
+
+    const result = await release(world, argsFor(world));
+
+    expectRefused(result, world, "the tag v0.13.0 already exists and is a higher version than 0.12.0");
+    expect(has(result.err.join("\n"), "Nothing was changed")).toBe(true);
+  });
+
+  it("refuses for a sha that is already merged too, which is where an old release would otherwise slip through", async () => {
+    const world = createWorld("0.12.0");
+    mergeAlready(world);
+    world.world.develop = newSha();
+    tagAt(world, "v0.12.1");
+
+    const result = await release(world, argsFor(world));
+
+    expectRefused(result, world, "the tag v0.12.1 already exists and is a higher version than 0.12.0");
+  });
+
+  it("compares as numbers, not text: 0.10.0 is above 0.9.1", async () => {
+    // As text v0.10.0 sorts before v0.9.1, so a list read to its end by text would stop at v0.9.1.
+    const refused = createWorld("0.9.2");
+    tagAt(refused, "v0.10.0");
+    tagAt(refused, "v0.9.1");
+    tagAt(refused, "v0.9.0");
+    expectRefused(await release(refused, argsFor(refused)), refused, "the tag v0.10.0");
+
+    const allowed = createWorld("0.10.1");
+    tagAt(allowed, "v0.10.0");
+    tagAt(allowed, "v0.9.1");
+    expect((await release(allowed, argsFor(allowed))).code).toBe(0);
+  });
+
+  it("names the highest of several higher tags", async () => {
+    const world = createWorld("0.12.0");
+    for (const name of ["v0.12.1", "v1.0.0", "v0.99.0", "v0.100.0"]) tagAt(world, name);
+
+    const result = await release(world, argsFor(world));
+
+    expectRefused(result, world, "the tag v1.0.0 already exists");
+  });
+
+  it("is not stopped by lower tags, or by a tag whose name only starts with its own version", async () => {
+    const world = createWorld("0.12.0");
+    for (const name of ["v0.11.0", "v0.1.0", "v0.9.9", "v0.12.0-never"]) tagAt(world, name);
+
+    const result = await release(world, argsFor(world));
+
+    expect(result.code).toBe(0);
+  });
+
+  it.each(["v0.13.0-rc.1", "v2.0.0-beta", "v1", "v1.0", "v01.2.3", "v0.13.0.1", "vnext", "v", "v0.13.0+build", "v1.2.3 "])(
+    "ignores a tag that is not exactly v and three numbers: %j",
+    async (name) => {
+      const world = createWorld("0.12.0");
+      tagAt(world, name);
+
+      const result = await release(world, argsFor(world));
+
+      expect(result.code).toBe(0);
+    },
+  );
+
+  it("reads every page of the list when GitHub pages it, so a higher tag on a later page is found", async () => {
+    const world = createWorld("0.12.0");
+    world.world.tagPageSize = 2;
+    for (const name of ["v0.1.0", "v0.2.0", "v0.3.0", "v0.4.0", "v0.5.0", "v0.6.0", "v0.7.0", "v0.8.0", "v0.9.0", "v0.99.0"]) tagAt(world, name);
+
+    const result = await release(world, argsFor(world));
+
+    expectRefused(result, world, "the tag v0.99.0 already exists");
+    expect(world.world.requests.filter((request) => request.path === "/git/matching-refs/tags/v").length).toBeGreaterThan(2);
+  });
+
+  it("ends when GitHub ignores the page and sends the whole list every time", async () => {
+    const world = createWorld("0.12.0");
+    world.world.tagsIgnorePage = true;
+    tagAt(world, "v0.11.0");
+
+    const result = await release(world, argsFor(world));
+
+    expect(result.code).toBe(0);
+    expect(world.world.requests.filter((request) => request.path === "/git/matching-refs/tags/v")).toHaveLength(2);
+  });
+
+  it("exits 2, changing nothing, when the list never ends, because a bound passed and it cannot be sure", async () => {
+    const world = createWorld("0.12.0");
+    world.world.endlessTags = true;
+
+    const result = await release(world, argsFor(world));
+
+    expect(result.code).toBe(2);
+    expect(world.writes()).toEqual([]);
+    expect(has(result.err.join("\n"), "more tags than this tool will read")).toBe(true);
+  });
+
+  it("reads the list before it writes anything, and stops with the step named when it cannot", async () => {
+    const world = createWorld();
+    world.world.intercept = (request) => (request.path === "/git/matching-refs/tags/v" ? new Response("{}", { status: 500 }) : undefined);
+
+    const result = await release(world, argsFor(world));
+
+    expectRefused(result, world, "listing the tags failed: HTTP 500");
+  });
+
+  it("asks for the tags that start with v, as a list", async () => {
+    const world = createWorld();
+
+    await release(world, argsFor(world));
+
+    const asked = world.world.requests.find((request) => request.path === "/git/matching-refs/tags/v");
+    expect(asked?.method).toBe("GET");
+    expect(asked?.query.get("per_page")).toBe("100");
+    expect(asked?.query.get("page")).toBe("1");
   });
 });
 
@@ -655,6 +805,11 @@ describe("bot release, when everything is in order", () => {
     expect(has(result.printed, world.world.main)).toBe(true);
     expect(has(result.printed, "check staging")).toBe(true);
     expect(has(result.printed, `npm run bot -- production 0.12.0 ${world.world.main}`)).toBe(true);
+    // It names the command, and says that until deploy.yml deploys on its tag the
+    // command starts nothing, so production is deployed the way it was before.
+    expect(result.out.find((line) => line.includes("next:"))).toBe(
+      `  next:          check staging, then run \`npm run bot -- production 0.12.0 ${world.world.main}\` (until deploy.yml deploys on a production/v* tag, that command starts nothing: deploy production the way you did before instead)`,
+    );
   });
 
   it("asks for the permissions it needs and no more", async () => {
@@ -1023,16 +1178,52 @@ describe("bot release and the merge", () => {
     expect(world.writes()).toEqual(["PUT /pulls/7/merge"]);
   });
 
-  it("stops on any other status, naming it", async () => {
+  it.each([400, 401, 403, 404, 422])("stops on a %i, naming it, as a refusal", async (status) => {
     const world = createWorld();
     world.world.pulls.push(openPull(7, world.sha));
-    world.world.intercept = (request) => (request.method === "PUT" ? new Response("{}", { status: 500 }) : undefined);
+    world.world.intercept = (request) => (request.method === "PUT" ? new Response("{}", { status }) : undefined);
 
     const result = await release(world, argsFor(world));
 
     expect(result.code).toBe(1);
-    expect(has(result.err.join("\n"), "merging the pull request failed: HTTP 500")).toBe(true);
+    expect(has(result.err.join("\n"), `merging the pull request failed: HTTP ${status}`)).toBe(true);
+    expect(has(result.err.join("\n"), "not known whether it merged")).toBe(false);
     expect(world.world.tags).toEqual({});
+  });
+
+  it.each([500, 502, 503, 504])(
+    "exits 2 on a server error (%i), because the merge may have happened, saying so and that running it again carries on",
+    async (status) => {
+      const world = createWorld();
+      world.world.pulls.push(openPull(7, world.sha));
+      world.world.intercept = (request) => (request.method === "PUT" ? new Response("{}", { status }) : undefined);
+
+      const result = await release(world, argsFor(world));
+
+      expect(result.code).toBe(2);
+      const said = result.err.join("\n");
+      expect(has(said, `merging the pull request failed: HTTP ${status}`)).toBe(true);
+      expect(has(said, "not known whether it merged")).toBe(true);
+      expect(has(said, "Run the same command again")).toBe(true);
+      expect(world.world.tags).toEqual({});
+    },
+  );
+
+  it("carries on from a merge whose answer was a server error, when run again: it only tags", async () => {
+    const world = createWorld();
+    world.world.pulls.push(openPull(7, world.sha));
+    world.world.mergeAnswerStatus = 502;
+    const first = await release(world, argsFor(world));
+    expect(first.code).toBe(2);
+    expect(world.world.pulls[0]?.merged_at).not.toBeNull();
+    expect(world.world.tags).toEqual({});
+
+    world.world.mergeAnswerStatus = undefined;
+    const second = await release(world, argsFor(world));
+
+    expect(second.code).toBe(0);
+    expect(world.writes()).toEqual(["PUT /pulls/7/merge", "POST /git/refs"]);
+    expect(world.world.tags["v0.12.0"]?.sha).toBe(world.world.main);
   });
 
   it("exits 2 when the merge call gets no answer, saying the outcome is unknown and that running it again carries on", async () => {
@@ -1074,6 +1265,21 @@ describe("bot release and the merge", () => {
 
     expect(result.code).toBe(2);
     expect(has(result.err.join("\n"), "not known whether it merged")).toBe(true);
+    expect(world.world.tags).toEqual({});
+  });
+
+  it("exits 2 when the merge is answered with a 200 whose body cannot be read, since a 200 says it merged", async () => {
+    const world = createWorld();
+    world.world.pulls.push(openPull(7, world.sha));
+    world.world.intercept = (request) => (request.method === "PUT" ? new Response("not json", { status: 200 }) : undefined);
+
+    const result = await release(world, argsFor(world));
+
+    expect(result.code).toBe(2);
+    const said = result.err.join("\n");
+    expect(has(said, "GitHub answered that it merged the pull request (HTTP 200)")).toBe(true);
+    expect(has(said, "Run the same command again")).toBe(true);
+    expect(world.writes()).toEqual(["PUT /pulls/7/merge"]);
     expect(world.world.tags).toEqual({});
   });
 
@@ -1123,6 +1329,46 @@ describe("bot release and the merge", () => {
 
     expect(result.code).toBe(1);
     expect(has(result.err.join("\n"), "different commit")).toBe(true);
+  });
+
+  it.each([
+    ["no answer", () => new TypeError("fetch failed")],
+    ["a server error", () => new Response("{}", { status: 502 })],
+  ])("exits 2 when the tag call gets %s, since the tag may have been made, saying the merge is done", async (_name, answer) => {
+    const world = createWorld();
+    world.world.intercept = (request) => (request.path === "/git/refs" ? answer() : undefined);
+
+    const result = await release(world, argsFor(world));
+
+    expect(result.code).toBe(2);
+    const said = result.err.join("\n");
+    expect(has(said, "not known whether v0.12.0 was made")).toBe(true);
+    expect(has(said, "The merge is done as")).toBe(true);
+    expect(has(said, "Run the same command again")).toBe(true);
+  });
+
+  it("exits 2 when the tag call is answered with a 201 whose body cannot be read, since a 201 says it was made", async () => {
+    const world = createWorld();
+    world.world.intercept = (request) => (request.path === "/git/refs" ? new Response("not json", { status: 201 }) : undefined);
+
+    const result = await release(world, argsFor(world));
+
+    expect(result.code).toBe(2);
+    const said = result.err.join("\n");
+    expect(has(said, "GitHub answered that it made v0.12.0 (HTTP 201)")).toBe(true);
+    expect(has(said, "The merge is done as")).toBe(true);
+  });
+
+  it("exits 1, and makes no tag, when a read that checks the merge gets no answer, since the tag call was not made", async () => {
+    const world = createWorld();
+    world.world.intercept = (request) => (request.path.startsWith("/git/commits/") ? new TypeError("fetch failed") : undefined);
+
+    const result = await release(world, argsFor(world));
+
+    expect(result.code).toBe(1);
+    expect(world.writes().includes("POST /git/refs")).toBe(false);
+    expect(world.world.tags).toEqual({});
+    expect(has(result.err.join("\n"), "The merge is done as")).toBe(true);
   });
 });
 
@@ -1215,7 +1461,8 @@ describe("bot release run again after a part-way failure", () => {
     const world = createWorld();
     world.world.intercept = (request) => (request.path === "/git/refs" ? new Response("{}", { status: 500 }) : undefined);
     const first = await release(world, argsFor(world));
-    expect(first.code).toBe(1);
+    expect(first.code).toBe(2);
+    expect(has(first.err.join("\n"), "not known whether v0.12.0 was made")).toBe(true);
     const afterFirst = world.writes();
     expect(afterFirst.at(-1)).toBe("POST /git/refs");
 
@@ -1293,6 +1540,25 @@ describe("bot release and its token", () => {
     expect(failed).toBe(1);
     expect(leaks(other.join("\n"), [marker])).toBe(false);
     expect(world.world.requests).toEqual([]);
+  });
+
+  it("says the release stopped when it meets an unexpected error, and never prints that error's text", async () => {
+    const world = createWorld();
+    const marker = newMarker();
+    const err: string[] = [];
+
+    await runRelease({
+      args: argsFor(world),
+      mint: vi.fn(async () => ({ token: newToken() })),
+      fetch: world.fetch,
+      out: () => {
+        throw new TypeError(marker);
+      },
+      fail: (line: string) => err.push(line),
+    });
+
+    expect(err).toEqual(["bot: the release stopped on an unexpected error."]);
+    expect(leaks(err.join("\n"), [marker])).toBe(false);
   });
 
   it("never prints what GitHub answers with when it refuses", async () => {

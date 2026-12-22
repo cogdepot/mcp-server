@@ -76,14 +76,21 @@ function titleIsVersion(title, version) {
 }
 
 /**
+ * The level of a version's heading, as in `## 0.11.0 - 2026-12-20`. A deeper heading
+ * that happens to start with a version, inside another version's entry, cannot stand
+ * in for the real one.
+ */
+export const VERSION_HEADING_LEVEL = 2;
+
+/**
  * The section for `version`: `{ level, title, headings }`, where `headings` are the
  * headings inside it (every heading below the version's own, down to the next
  * heading of the version's level or higher). Returns undefined when the changelog
- * has no heading for exactly that version.
+ * has no level 2 heading for exactly that version.
  */
 export function findVersionSection(markdown, version) {
   const headings = headingsOf(markdown);
-  const start = headings.findIndex((heading) => titleIsVersion(heading.title, version));
+  const start = headings.findIndex((heading) => heading.level === VERSION_HEADING_LEVEL && titleIsVersion(heading.title, version));
   if (start < 0) return undefined;
   const own = headings[start];
   const inside = [];

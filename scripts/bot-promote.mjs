@@ -9,10 +9,11 @@
  * commit:
  *
  *   - the version is MAJOR.MINOR.PATCH, is the one in package.json at that sha, and
- *     has no tag yet;
+ *     has no tag yet, and no higher version is tagged (publishing makes the newest
+ *     tag the latest release, so an old commit is never tagged over a newer one);
  *   - the sha is the current develop on GitHub, and CHANGELOG.md at that sha has a
- *     heading for the version (the push hook that asks for one cannot see this
- *     tool's own push);
+ *     level 2 heading for the version (the push hook that asks for one cannot see
+ *     this tool's own push);
  *   - if the version's own section has a "Release order" heading, the release
  *     depends on something that must be live first, and it is refused until
  *     `--release-order-done` says that it is;
@@ -27,23 +28,30 @@
  * Run again after a failure part way, it carries on from what exists: an open pull
  * request is reused, a merged one is not merged again, and a missing tag is made.
  *
- * Exit codes: 0 done, 1 refused or failed, 2 could not check (the wait ran out, or
- * the merge call got no answer so its outcome is unknown).
+ * Exit codes: 0 done, 1 refused or failed, 2 could not check (the wait ran out, the
+ * tags were too many to read them all, or the merge call or the tag call got no
+ * answer, a server error or a success whose answer could not be read, so what it
+ * did is not known).
  */
 
 import { EXIT_DONE, EXIT_FAILED, EXIT_UNCHECKED } from "./bot-git.mjs";
+import { GitHubError, REPOSITORY, assertPositiveInteger, assertSha } from "./bot-github.mjs";
 import {
-  GitHubError,
-  REPOSITORY,
-  SHA_PATTERN,
-  assertPositiveInteger,
-  assertSha,
-  createGitHub,
-  decodeFile,
-  isUsableToken,
-} from "./bot-github.mjs";
-import { BotTokenError, REPOSITORY_OWNER, mintInstallationToken } from "./bot-token.mjs";
-import { findVersionSection, releaseOrderHeading } from "./changelog.mjs";
+  RELEASE_ORDER_OPTION,
+  Stop,
+  isHigherVersion,
+  parseVersionAndSha,
+  readText,
+  releaseOrderState,
+  runVerb,
+  shown,
+  sleepFor,
+  tagTarget,
+  versionNumbers,
+  versionSectionAt,
+  word,
+} from "./bot-verb.mjs";
+import { REPOSITORY_OWNER } from "./bot-token.mjs";
 
 /**
  * What a release needs and nothing more: `contents` to merge and to tag,
@@ -75,79 +83,45 @@ export const POLL_INTERVAL_MS = 15_000;
 export const RELEASE_USAGE =
   "release <version> <sha> [--release-order-done]   promote the sha, which must be the current develop, to main and tag v<version>";
 
-const VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-const RELEASE_ORDER_OPTION = "--release-order-done";
-
-/** Stops the release with an exit code and a message that is safe to print. */
-class Stop extends Error {
-  constructor(code, message) {
-    super(message);
-    this.name = "Stop";
-    this.code = code;
-  }
-}
-
-const shown = (value) => JSON.stringify(String(value).slice(0, 40));
-/** A word from GitHub that is only printed if it is a plain lowercase word. */
-const word = (value) => (typeof value === "string" && /^[a-z_]{1,30}$/.test(value) ? value : "unknown");
-const sleepFor = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-
-/**
- * Reads the command line: `<version> <sha>` and, before or after them,
- * `--release-order-done`. Returns `{ ok: true, version, sha, releaseOrderDone }` or
- * `{ ok: false, message }`.
- */
+/** Reads the command line: `<version> <sha>` and, before or after them, `--release-order-done`. */
 export function parseReleaseArguments(args) {
-  const positional = [];
-  let releaseOrderDone = false;
-  for (const raw of args) {
-    const argument = String(raw);
-    if (argument === RELEASE_ORDER_OPTION) {
-      if (releaseOrderDone) return { ok: false, message: `${RELEASE_ORDER_OPTION} was given twice` };
-      releaseOrderDone = true;
-    } else if (argument.startsWith("-")) {
-      return { ok: false, message: `unknown option ${shown(argument)}; the only option is ${RELEASE_ORDER_OPTION}` };
-    } else {
-      positional.push(argument);
-    }
-  }
-  if (positional.length !== 2) {
-    return { ok: false, message: `release takes a version and a sha.\n  ${RELEASE_USAGE}` };
-  }
-  const [version, sha] = positional;
-  if (!VERSION_PATTERN.test(version)) {
-    return { ok: false, message: `${shown(version)} is not a version as MAJOR.MINOR.PATCH, with nothing after it` };
-  }
-  if (!SHA_PATTERN.test(sha)) {
-    return { ok: false, message: "the sha must be exactly 40 lowercase hex characters, not a branch, a tag or an abbreviation" };
-  }
-  return { ok: true, version, sha, releaseOrderDone };
-}
-
-/** The text of a file of the repository at a commit; `missing` is what to say if it is not there. */
-async function readText(github, path, sha, missing) {
-  const step = `reading ${path} at that sha`;
-  const answer = await github.call({ step, path: `/contents/${path}`, query: { ref: sha }, ok: [200, 404] });
-  if (answer.status === 404) throw new Stop(EXIT_FAILED, missing);
-  return decodeFile(answer.body, step);
+  return parseVersionAndSha({ args, verb: "release", usage: RELEASE_USAGE });
 }
 
 /** Whether a pull request goes from develop to main, as a promotion does. */
 const isPromotion = (pull) => pull?.base?.ref === "main" && pull?.head?.ref === "develop";
 
-/** The commit a tag points at (an annotated tag is followed once), or undefined if there is no such tag. */
-async function tagTarget(github, tag) {
-  const found = await github.call({ step: "looking for the tag", path: `/git/ref/tags/${tag}`, ok: [200, 404] });
-  if (found.status === 404) return undefined;
-  let kind = found.body.object?.type;
-  let target = assertSha(found.body.object?.sha, "the tag's object");
-  if (kind === "tag") {
-    const annotated = await github.call({ step: "reading the annotated tag", path: `/git/tags/${target}` });
-    kind = annotated.body.object?.type;
-    target = assertSha(annotated.body.object?.sha, "the annotated tag's object");
+/** How many tags one look at the list may span before it is too many to be sure of. */
+const TAG_PAGES = 20;
+
+/**
+ * The highest `v<MAJOR.MINOR.PATCH>` tag, or undefined if there is none. The answer is
+ * ordered as text, so the versions are compared as numbers; a ref that is not exactly
+ * `refs/tags/v` and three numbers is ignored. It reads page after page until one brings
+ * nothing new, so it is right whether the API pages its answer or sends it whole.
+ */
+async function highestTag(github) {
+  const seen = new Set();
+  let highest;
+  for (let page = 1; page <= TAG_PAGES; page += 1) {
+    const { body } = await github.call({
+      step: "listing the tags",
+      path: "/git/matching-refs/tags/v",
+      query: { per_page: "100", page: String(page) },
+      shape: "array",
+    });
+    let fresh = 0;
+    for (const entry of body) {
+      const ref = entry?.ref;
+      if (typeof ref !== "string" || seen.has(ref)) continue;
+      seen.add(ref);
+      fresh += 1;
+      const version = /^refs\/tags\/v(.+)$/.exec(ref)?.[1];
+      if (versionNumbers(version) !== undefined && (highest === undefined || isHigherVersion(version, highest))) highest = version;
+    }
+    if (fresh === 0) return highest === undefined ? undefined : `v${highest}`;
   }
-  if (kind !== "commit") throw new Stop(EXIT_FAILED, `the tag ${tag} exists and points at something that is not a commit`);
-  return target;
+  throw new Stop(EXIT_UNCHECKED, "there are more tags than this tool will read, so it cannot be sure that no higher version is tagged. Nothing was changed.");
 }
 
 /**
@@ -259,6 +233,20 @@ async function merge({ github, number, sha }) {
         `merging the pull request got no answer, so it is not known whether it merged. Run the same command again: it carries on from what exists.`,
       );
     }
+    // A server error is an answer, but not one that says the merge did not happen.
+    if (error instanceof GitHubError && Number.isInteger(error.status) && error.status >= 500) {
+      throw new Stop(
+        EXIT_UNCHECKED,
+        `${error.message}, so it is not known whether it merged. Run the same command again: it carries on from what exists.`,
+      );
+    }
+    // A 2xx says the merge happened, even when the rest of the answer cannot be read.
+    if (error instanceof GitHubError && Number.isInteger(error.status) && error.status >= 200 && error.status < 300) {
+      throw new Stop(
+        EXIT_UNCHECKED,
+        `GitHub answered that it merged the pull request (HTTP ${error.status}), but the answer could not be read, so the merge commit is not known and nothing was tagged. Run the same command again: it carries on from the merge.`,
+      );
+    }
     throw error;
   }
   if (answer.status === 409) {
@@ -317,22 +305,26 @@ async function promote({ parsed, github, now, sleep, boundMs, intervalMs, out })
     throw new Stop(EXIT_FAILED, `package.json at that sha says ${shown(packageVersion)}, not ${version}. Bump the version first.`);
   }
 
-  const changelog = await readText(github, "CHANGELOG.md", sha, `CHANGELOG.md was not found at that sha, so it has no entry for ${version}.`);
-  const section = findVersionSection(changelog, version);
+  const section = await versionSectionAt({
+    github,
+    sha,
+    version,
+    missing: `CHANGELOG.md was not found at that sha, so it has no entry for ${version}.`,
+  });
   if (section === undefined) {
     throw new Stop(
       EXIT_FAILED,
-      `CHANGELOG.md at that sha has no heading for ${version}. Write its entry and push it first: nothing else checks for one when this tool pushes.`,
+      `CHANGELOG.md at that sha has no heading for ${version} at level 2, as in "## ${version}". Write its entry and push it first: nothing else checks for one when this tool pushes.`,
     );
   }
-  const hold = releaseOrderHeading(section);
-  if (hold !== undefined && !releaseOrderDone) {
+  const hold = releaseOrderState(section, releaseOrderDone);
+  if (hold.state === "held") {
     throw new Stop(
       EXIT_FAILED,
-      `CHANGELOG.md's section for ${version} has the heading ${shown(hold)}: this release depends on something that must be live first. When it is, run the same command again with ${RELEASE_ORDER_OPTION}.`,
+      `CHANGELOG.md's section for ${version} has the heading ${shown(hold.heading)}: this release depends on something that must be live first. When it is, run the same command again with ${RELEASE_ORDER_OPTION}.`,
     );
   }
-  if (hold === undefined && releaseOrderDone) {
+  if (hold.state === "meaningless") {
     throw new Stop(EXIT_FAILED, `${RELEASE_ORDER_OPTION} was given, but CHANGELOG.md's section for ${version} has no "Release order" heading, so it means nothing.`);
   }
 
@@ -353,6 +345,17 @@ async function promote({ parsed, github, now, sleep, boundMs, intervalMs, out })
       existing === mergedAs
         ? `the release is already tagged there: ${tag} is the merge commit ${mergedAs} of this sha.`
         : `the tag ${tag} already exists, so ${version} cannot be released again.`,
+    );
+  }
+
+  // Whatever else is true of the sha, an older version is never tagged over a newer one:
+  // publishing makes the newest tag npm's latest, so tagging an old commit now would
+  // ship old code as the latest release. This holds for a sha that is already merged too.
+  const higher = await highestTag(github);
+  if (higher !== undefined && isHigherVersion(higher.slice(1), version)) {
+    throw new Stop(
+      EXIT_FAILED,
+      `the tag ${higher} already exists and is a higher version than ${version}, so tagging ${tag} would make an older commit the latest release. Nothing was changed.`,
     );
   }
 
@@ -401,18 +404,9 @@ async function promote({ parsed, github, now, sleep, boundMs, intervalMs, out })
   const mergeSha = mergedAs ?? (await merge({ github, number, sha }));
   if (mergedAs === undefined) out(`bot: merged the pull request as ${mergeSha}.`);
 
+  // The checks of the merge are reads, so a failure there means no tag was made.
   try {
     await checkMerge({ github, sha, mergeSha });
-    const created = await github.call({
-      step: "creating the tag",
-      method: "POST",
-      path: "/git/refs",
-      body: { ref: `refs/tags/${tag}`, sha: mergeSha },
-      ok: [201],
-    });
-    if (created.body.object?.sha !== undefined && created.body.object.sha !== mergeSha) {
-      throw new Stop(EXIT_FAILED, `GitHub made the tag ${tag} at a different commit than ${mergeSha}. Look at it before doing anything else.`);
-    }
   } catch (error) {
     if (error instanceof GitHubError) {
       throw new Stop(EXIT_FAILED, `${error.message}. The merge is done as ${mergeSha}; run the same command again to carry on.`);
@@ -420,11 +414,44 @@ async function promote({ parsed, github, now, sleep, boundMs, intervalMs, out })
     throw error;
   }
 
+  let created;
+  try {
+    created = await github.call({
+      step: "creating the tag",
+      method: "POST",
+      path: "/git/refs",
+      body: { ref: `refs/tags/${tag}`, sha: mergeSha },
+      ok: [201],
+    });
+  } catch (error) {
+    // No answer, or a server error, does not say the tag was not made.
+    if (error instanceof GitHubError && (error.noAnswer || (Number.isInteger(error.status) && error.status >= 500))) {
+      throw new Stop(
+        EXIT_UNCHECKED,
+        `${error.message}, so it is not known whether ${tag} was made. The merge is done as ${mergeSha}. Run the same command again: if the tag was made, it will say the release is already tagged there.`,
+      );
+    }
+    // A 2xx says the tag was made, even when the rest of the answer cannot be read.
+    if (error instanceof GitHubError && Number.isInteger(error.status) && error.status >= 200 && error.status < 300) {
+      throw new Stop(
+        EXIT_UNCHECKED,
+        `GitHub answered that it made ${tag} (HTTP ${error.status}), but the answer could not be read, so where it points was not checked. The merge is done as ${mergeSha}. Run the same command again: it will say whether the release is tagged there.`,
+      );
+    }
+    if (error instanceof GitHubError) {
+      throw new Stop(EXIT_FAILED, `${error.message}. The merge is done as ${mergeSha}; run the same command again to carry on.`);
+    }
+    throw error;
+  }
+  if (created.body.object?.sha !== undefined && created.body.object.sha !== mergeSha) {
+    throw new Stop(EXIT_FAILED, `GitHub made the tag ${tag} at a different commit than ${mergeSha}. Look at it before doing anything else.`);
+  }
+
   out(`bot: released ${version}.`);
   out(`  tag:           ${tag}`);
   out(`  merge commit:  ${mergeSha}`);
   out(
-    `  next:          check staging, then run \`npm run bot -- production ${version} ${mergeSha}\` (the production verb comes in a later change to this tool; until it is there, deploy production the way you did before)`,
+    `  next:          check staging, then run \`npm run bot -- production ${version} ${mergeSha}\` (until deploy.yml deploys on a production/v* tag, that command starts nothing: deploy production the way you did before instead)`,
   );
   return EXIT_DONE;
 }
@@ -435,8 +462,8 @@ async function promote({ parsed, github, now, sleep, boundMs, intervalMs, out })
  */
 export async function runRelease({
   args,
-  mint = mintInstallationToken,
-  fetch = globalThis.fetch,
+  mint,
+  fetch,
   now = () => performance.now(),
   sleep = sleepFor,
   boundMs = CHECK_BOUND_MS,
@@ -445,37 +472,15 @@ export async function runRelease({
   out = console.log,
   fail = console.error,
 }) {
-  const parsed = parseReleaseArguments(args);
-  if (!parsed.ok) {
-    fail(`bot: ${parsed.message}`);
-    return EXIT_FAILED;
-  }
-
-  let minted;
-  try {
-    minted = await mint({ permissions: { ...RELEASE_PERMISSIONS } });
-  } catch (error) {
-    fail(`bot: ${error instanceof BotTokenError ? error.message : "could not get a token"}`);
-    return EXIT_FAILED;
-  }
-  if (!isUsableToken(minted?.token)) {
-    fail("bot: refusing to start without a usable token.");
-    return EXIT_FAILED;
-  }
-
-  try {
-    const github = createGitHub({ token: minted.token, fetch, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
-    return await promote({ parsed, github, now, sleep, boundMs, intervalMs, out });
-  } catch (error) {
-    if (error instanceof Stop) {
-      fail(`bot: ${error.message}`);
-      return error.code;
-    }
-    if (error instanceof GitHubError) {
-      fail(`bot: ${error.message}.`);
-      return EXIT_FAILED;
-    }
-    fail("bot: the release stopped on an unexpected error.");
-    return EXIT_FAILED;
-  }
+  return runVerb({
+    args,
+    parse: parseReleaseArguments,
+    permissions: RELEASE_PERMISSIONS,
+    mint,
+    fetch,
+    timeoutMs,
+    fail,
+    name: "the release",
+    run: (github, parsed) => promote({ parsed, github, now, sleep, boundMs, intervalMs, out }),
+  });
 }
