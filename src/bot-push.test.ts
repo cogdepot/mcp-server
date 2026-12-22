@@ -824,9 +824,11 @@ describe("the bot command", () => {
   it("lists in its usage only verbs that exist, each with its own file", () => {
     const verbs = Object.keys(VERBS);
 
-    expect(verbs).toEqual(["push"]);
+    // The file each verb lives in: `release` is in the promotion module.
+    const files: Record<string, string> = { push: "bot-push.mjs", release: "bot-promote.mjs" };
+    expect(verbs).toEqual(Object.keys(files));
     for (const verb of verbs) {
-      expect(existsSync(join(repositoryRoot, "scripts", `bot-${verb}.mjs`))).toBe(true);
+      expect(existsSync(join(repositoryRoot, "scripts", files[verb] ?? "missing"))).toBe(true);
       expect(usageText().includes(`  ${VERBS[verb]?.usage}`)).toBe(true);
     }
     const listed = usageText().split("\n").slice(1);
@@ -834,7 +836,7 @@ describe("the bot command", () => {
   });
 
   it("refuses no verb and an unknown one, with the usage, and exits 1", async () => {
-    for (const argv of [[], ["frob"], ["PUSH"], ["release"], ["__proto__"], ["constructor"], ["toString"]]) {
+    for (const argv of [[], ["frob"], ["PUSH"], ["Release"], ["production"], ["__proto__"], ["constructor"], ["toString"]]) {
       const err: string[] = [];
       // Should one of these names become a verb, it still gets no real token or git.
       const mint = vi.fn(async () => {

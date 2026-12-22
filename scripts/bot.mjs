@@ -3,13 +3,14 @@
  *
  *   npm run bot -- <verb> [arguments]
  *
- * Each verb lives in its own `scripts/bot-<verb>.mjs` and is listed in `VERBS`
- * below; the usage text is built from that list, so it names only verbs that
- * exist. Importing this file does nothing: the tool runs only when node was
- * started with this file.
+ * Each verb lives in its own `scripts/bot-*.mjs` and is listed in `VERBS` below;
+ * the usage text is built from that list, so it names only verbs that exist.
+ * Importing this file does nothing: the tool runs only when node was started with
+ * this file.
  *
  * Exit codes, for every verb: 0 done, 1 refused or failed, 2 could not check (a
- * bound passed, so nothing was proven either way).
+ * bound passed, or a merge got no answer so whether it happened is unknown:
+ * nothing was proven either way).
  */
 
 import { realpathSync } from "node:fs";
@@ -17,11 +18,13 @@ import { win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { EXIT_FAILED } from "./bot-git.mjs";
+import { RELEASE_USAGE, runRelease } from "./bot-promote.mjs";
 import { PUSH_USAGE, runPush } from "./bot-push.mjs";
 
 /** Verb name to its handler and its line of usage. */
 export const VERBS = Object.freeze({
   push: Object.freeze({ usage: PUSH_USAGE, run: runPush }),
+  release: Object.freeze({ usage: RELEASE_USAGE, run: runRelease }),
 });
 
 export function usageText() {

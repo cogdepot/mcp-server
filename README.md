@@ -939,7 +939,7 @@ secret `RELEASE_APP_PRIVATE_KEY`, so a rotation or a revocation has to account f
 | Branch | Purpose |
 |--------|---------|
 | `develop` | Integration branch. All work lands here, direct pushes allowed |
-| `main` | Release. Reached only by the `release` workflow; tags on `main` publish |
+| `main` | Release. Reached only through a promotion pull request merged as the release bot, by the `release` workflow or `npm run bot -- release`; tags on `main` publish |
 
 ## Commit identity
 
@@ -1046,9 +1046,11 @@ none of it.
 ### Promoting and tagging
 
 `main` requires a pull request and passing checks, with no bypass actors. It is
-reached only through the `release` workflow, which authenticates as the
-`cogdepot-bot` GitHub App so the public release trail is not a personal account.
-That also matters mechanically: a tag pushed with the built-in `GITHUB_TOKEN`
+reached only through a promotion pull request opened and merged as the
+`cogdepot-bot` GitHub App, so the public release trail is not a personal account:
+by the `release` workflow, or from the operator's machine by
+`npm run bot -- release <version> <sha>`, which promotes that one commit and tags
+it. That also matters mechanically: a tag pushed with the built-in `GITHUB_TOKEN`
 would not trigger the publish workflow, while an App installation token does.
 
 ```bash
