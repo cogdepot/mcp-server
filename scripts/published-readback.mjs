@@ -62,6 +62,19 @@ const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 
 const FOLDER_PREFIX = "cogdepot-readback-";
 
+/**
+ * Names the read-back's child never inherits, compared without regard to case
+ * (Windows environment names are case-insensitive, and so is a careless export):
+ * everything starting with one of these prefixes, and these exact names.
+ */
+const WITHHELD_PREFIXES = ["COGDEPOT_", "ACTIONS_"];
+const WITHHELD_NAMES = new Set(["GITHUB_TOKEN", "GH_TOKEN", "NODE_AUTH_TOKEN", "NPM_TOKEN"]);
+
+function isWithheld(name) {
+  const upper = name.toUpperCase();
+  return WITHHELD_NAMES.has(upper) || WITHHELD_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
 export function sleepFor(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
@@ -146,12 +159,20 @@ function isInside(parent, candidate) {
  * in, its environment and whether it needs a shell. Creates the folder, which is
  * the caller's to remove (see removeFolder).
  *
- * The environment is the full one with COGDEPOT_ stripped. A minimal env does NOT
- * work: npx on Windows needs APPDATA, TEMP and SystemRoot, and the failure mode
- * is a spawn that hangs until the timeout rather than an error naming the cause.
- * Stripping COGDEPOT_ matters for a different reason - a developer with a staging
- * base URL exported would otherwise be checking a different deployment than the
- * one this asserts.
+ * The environment is the full one minus what the child must not hold. A minimal
+ * env does NOT work: npx on Windows needs APPDATA, TEMP and SystemRoot, and the
+ * failure mode is a spawn that hangs until the timeout rather than an error
+ * naming the cause.
+ *
+ * COGDEPOT_ is stripped because a developer with a staging base URL exported
+ * would otherwise be checking a different deployment than the one this asserts.
+ *
+ * ACTIONS_ and the tokens GITHUB_TOKEN, GH_TOKEN, NODE_AUTH_TOKEN and NPM_TOKEN
+ * are stripped for another reason. The child runs whatever dependencies npx
+ * resolves at that moment, inside a job that holds an OIDC permission, and the
+ * runner puts the means of using it (ACTIONS_ID_TOKEN_REQUEST_*) and its other
+ * credentials in the environment. This narrows what a dependency is handed. It
+ * is not a sandbox: the child still runs with the job's user, files and network.
  *
  * The key is set because the keyed tools are not advertised without one, and two
  * of the things asserted live on keyed tools. It is never sent anywhere: the
@@ -169,7 +190,7 @@ export function prepareReadback(
   }
 
   const readbackEnv = Object.fromEntries(
-    Object.entries(env).filter(([name]) => !name.startsWith("COGDEPOT_")),
+    Object.entries(env).filter(([name]) => !isWithheld(name)),
   );
   readbackEnv.COGDEPOT_API_KEY = "verify-published-not-a-real-key";
 

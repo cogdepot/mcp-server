@@ -249,6 +249,67 @@ describe("the command the read-back runs", () => {
   });
 });
 
+describe("what the read-back's child is handed", () => {
+  // The child runs whatever dependencies npx resolves, in a job that holds an OIDC
+  // permission. None of these values are real: each is generated here.
+  const secret = () => `generated-${randomBytes(8).toString("hex")}`;
+
+  it("drops every ACTIONS_ name and the four tokens, whatever their case", () => {
+    const dropped = [
+      "ACTIONS_ID_TOKEN_REQUEST_URL",
+      "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+      "ACTIONS_RUNTIME_TOKEN",
+      "ACTIONS_CACHE_URL",
+      "actions_runtime_url",
+      "Actions_Result_Url",
+      "GITHUB_TOKEN",
+      "github_token",
+      "GH_TOKEN",
+      "Gh_Token",
+      "NODE_AUTH_TOKEN",
+      "node_auth_token",
+      "NPM_TOKEN",
+      "Npm_Token",
+      "COGDEPOT_API_BASE_URL",
+      "Cogdepot_Anything",
+    ];
+    const values = Object.fromEntries(dropped.map((name) => [name, secret()]));
+
+    const run = prepared(exactSpec(ownVersion), { env: { ...values, PATH: "kept-path" } });
+
+    for (const name of dropped) expect(Object.keys(run.env)).not.toContain(name);
+    for (const value of Object.values(values)) expect(Object.values(run.env)).not.toContain(value);
+    expect(run.env.PATH).toBe("kept-path");
+  });
+
+  it("keeps names that only resemble them, so the child can still run", () => {
+    const kept = {
+      PATH: "kept-path",
+      HOME: "kept-home",
+      APPDATA: "kept-appdata",
+      GITHUB_REF: "refs/tags/v0.12.0",
+      GITHUB_ACTIONS: "true",
+      MY_ACTIONS_TOKEN: "kept-lookalike",
+      ACTIONS: "kept-bare-name",
+      NPM_TOKEN_FILE: "kept-lookalike-too",
+    };
+
+    const run = prepared(exactSpec(ownVersion), { env: kept });
+
+    for (const [name, value] of Object.entries(kept)) expect(run.env[name]).toBe(value);
+  });
+
+  it("still sets its own placeholder key after dropping every inherited one", () => {
+    const inherited = secret();
+
+    const run = prepared(exactSpec(ownVersion), { env: { COGDEPOT_API_KEY: inherited, cogdepot_api_key: inherited } });
+
+    const keyNames = Object.keys(run.env).filter((name) => name.toUpperCase() === "COGDEPOT_API_KEY");
+    expect(keyNames).toEqual(["COGDEPOT_API_KEY"]);
+    expect(run.env.COGDEPOT_API_KEY).not.toBe(inherited);
+  });
+});
+
 describe("the spec", () => {
   it.each(["0.11.0", "1.0.0", "10.20.30", "1.0.0-rc.1", "2.0.0-beta"])("accepts %s", (version) => {
     expect(exactSpec(version)).toBe(`${PACKAGE}@${version}`);

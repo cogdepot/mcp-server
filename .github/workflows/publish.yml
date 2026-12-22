@@ -147,7 +147,9 @@ jobs:
         # the step that already succeeded, and the steps that did NOT run - the
         # registry publish - stay unreachable forever. Skipping is safe because
         # the very next step re-verifies the artefact npm actually serves; it
-        # does not take "already published" on trust.
+        # does not take "already published" on trust. The one gap is that
+        # step's exit 2: if npm is not seen serving the version within its
+        # wait, the registry steps run with nothing verified, on a warning.
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF#refs/tags/v}"
@@ -177,7 +179,35 @@ jobs:
         #
         # Before the registry publish deliberately. A tarball that does not do
         # what it claims should not also be advertised to every MCP client.
-        run: npm run verify:published -- "${GITHUB_REF#refs/tags/v}"
+        #
+        # It waits for npm first. `npm publish` returns before npm serves the
+        # version, so --wait-minutes=15 (three times the longest delay measured)
+        # polls the registry until the tarball answers and `latest` has moved,
+        # and only then runs the package. What it finds after that is the
+        # package's doing, not the clock's.
+        #
+        # The exit code is split the way verify.yml splits drift's:
+        #   0  the package advertises what was built: carry on.
+        #   1  it does not, or npm serves it and it does not start, or the
+        #      command line was refused: the job fails here, before the
+        #      registry publish. Any other non-zero code fails the same way.
+        #   2  npm was never seen serving it within the wait, so nothing was
+        #      proven either way: a warning, and the registry steps run. That is
+        #      not a verdict on the package. Failing here would skip the
+        #      registry steps for a release npm may well serve, as it did for
+        #      0.8.0; a re-run recovers that now, but a slow CDN should not turn
+        #      a release into a manual recovery.
+        run: |
+          set +e
+          npm run verify:published -- "${GITHUB_REF#refs/tags/v}" --wait-minutes=15
+          code=$?
+          set -e
+          if [ "$code" -eq 2 ]; then
+            echo "::warning::the published package could not be checked: npm was not seen serving it within 15 minutes, so nothing was proven either way. Continuing to the registry publish."
+            exit 0
+          fi
+          exit "$code"
+
       - name: Install mcp-publisher
         # Pinned, not `latest`: a publisher release must not be able to change
         # what a tagged release does.

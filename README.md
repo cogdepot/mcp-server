@@ -1054,12 +1054,12 @@ allows no free unpublish, so a release made on an unproven assumption is a
 deprecation notice forever, which is what 0.1.0 through 0.1.2 already are.
 
 After `npm publish`, and before the registry publish, `publish.yml` runs
-`verify:published`. That installs the tarball npm now serves and asks it what it
-advertises, because a publish can succeed and still ship the wrong thing - a
-stale `dist/`, a `files` list that omits a module, a build carrying the previous
-commit's output. It cannot prevent a bad release, only make one loud instead of
-silent; npm allows no free unpublish, so the remedy is always a follow-up
-version. Run it by hand with `npm run verify:published -- [version]`.
+`verify:published -- <version> --wait-minutes=15`. That installs the tarball npm
+now serves and asks it what it advertises, because a publish can succeed and still
+ship the wrong thing - a stale `dist/`, a `files` list that omits a module, a build
+carrying the previous commit's output. It cannot prevent a bad release, only make
+one loud instead of silent; npm allows no free unpublish, so the remedy is always
+a follow-up version. Run it by hand with `npm run verify:published -- [version]`.
 
 It asks npm for exactly `@cogdepot/mcp-server@<version>` and nothing else, three
 tries 20 seconds apart, each from a fresh empty temporary folder that is removed
@@ -1089,8 +1089,21 @@ seen serving it, so nothing was proven either way: the wait ran out and says wha
 was still missing, or, with no wait, the three tries never got an answer, which
 cannot tell a release npm does not serve yet from a package that does not start.
 
+`publish.yml` asks for a 15 minute wait, three times the longest delay measured
+after a publish, because `npm publish` returns before npm serves the version. It
+then splits the exit code the way `verify.yml` splits `drift`'s. `0` carries on to
+the registry steps. `1`, and any code other than `0` and `2`, fails the job before
+them: the package is wrong, or npm serves it and it does not start. `2` prints a
+`::warning::` that the published package could not be checked and lets the registry
+steps run, because it says nothing about the package, and failing there would leave
+the registry entry of a release npm may well serve waiting on a manual re-run. A
+warning is a prompt to run `npm run verify:published -- <version>` by hand once npm
+serves it.
+
 **To re-run a publish for a tag that is already cut**, dispatch `publish.yml`
-from the tag:
+from the tag. A re-run is no longer how a release gets past npm's propagation delay,
+which the read-back now waits out itself; it is the way back from a failure after
+`npm publish`, such as a registry step that did not succeed:
 
 ```bash
 gh workflow run publish.yml --repo cogdepot/mcp-server --ref v0.8.1
@@ -1102,12 +1115,15 @@ carrying `refs/heads/main` into the version checks. `npm publish` is skipped whe
 npm already serves that version, so the steps after it - `verify:published` and
 the registry publish - are reachable on a re-run. The skip is safe because
 `verify:published` still inspects the tarball npm actually serves; nothing takes
-"already published" on trust.
+"already published" on trust. The one gap is its exit `2`: if npm is not seen
+serving the version within the wait, the registry publish runs on a warning with
+nothing inspected.
 
-This exists because 0.8.0 needed it and did not have it. Three seconds after a
-correct publish, `verify:published` failed: run from the checkout, its exact spec
-could not resolve (see above), and its old `@latest` fallback answered with 0.7.0,
-which npm had not yet moved off. The registry steps skipped, and every re-run then
+This exists because 0.8.0 needed it and did not have it, and it is the exception
+rather than a step of a normal release. Three seconds after a correct publish,
+`verify:published` failed: run from the checkout, its exact spec could not resolve
+(see above), and its old `@latest` fallback answered with 0.7.0, which npm had not
+yet moved off. The registry steps skipped, and every re-run then
 failed earlier still - on `npm publish`, for a version npm already had. The npm
 release was fine; the registry entry was stranded, and no amount of re-running
 could reach it.
