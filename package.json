@@ -56,6 +56,7 @@
     "drift": "node scripts/drift.mjs",
     "version:check": "node scripts/version.mjs check",
     "bump": "node scripts/version.mjs",
+    "bot": "node scripts/bot.mjs",
     "verify": "npm run version:check && npm run typecheck && npm run coverage && npm run smoke",
     "verify:local": "npm run version:check && npm run typecheck && npm run test && node scripts/offline-ok.mjs drift smoke",
     "prepublishOnly": "npm run verify"
