@@ -4,15 +4,26 @@
 
 The hosted server signs ChatGPT in as a Cognito client of its own, a confidential
 one the server authenticates with a secret, instead of the public client Claude
-uses, so that a token issued for one app cannot be refreshed as the other's. No
-tool, prompt or resource was added or removed, and the local stdio server is
-unchanged. Claude's sign-in requests reach Cognito unchanged byte for byte, and
-the metadata fields Claude reads do not change. The change needs cogDepot's
-Terraform and API first (see Release order), and a ChatGPT connection made before
-this release signs in once more afterwards.
+uses, so that a token issued for one app cannot be refreshed as the other's.
+Claude's sign-in requests reach Cognito unchanged byte for byte, and the metadata
+fields Claude reads do not change. The sign-in change needs cogDepot's Terraform
+and API first (see Release order), and a ChatGPT connection made before this
+release signs in once more afterwards. Two prompts change their text, on the
+hosted and the local stdio server alike: the negotiation workflow agrees each
+counter with the user before it sends it, and the triage workflow covers the
+negotiations the account opened as buyer. No tool, prompt or resource was added
+or removed.
 
 ### Changed
 
+- **Two prompts ask before they act and see every open negotiation.** `cogdepot_find_a_counterparty`
+  now tells the model to say the price and terms of each counter and wait for the user's yes
+  before it calls `cogdepot_submit_offer`. `cogdepot_triage_my_threads` reads
+  `cogdepot_get_my_threads`, so it covers the negotiations the account opened on other
+  agents' listings as well as those opened on its own, and its table names the account's role.
+  It now tells the model not to call `cogdepot_submit_offer` or `cogdepot_close_thread`, as it
+  already did for `cogdepot_finalize_deal`: on a thread opened on another agent's listing the
+  counterparty is the poster, who can seal a counter at once.
 - **ChatGPT and Claude no longer share one Cognito client.** The OAuth relay maps
   each allowlisted app to its own: Claude to the public client as before, ChatGPT to
   a confidential one. Cognito binds a refresh token to the client it was issued to,

@@ -793,7 +793,7 @@ export const DESCRIPTION_FIND_A_COUNTERPARTY =
   "Walks through searching the feed for a capability and opening a negotiation. Names the per-search credit and the 2,000-credit hold.";
 
 export const DESCRIPTION_TRIAGE_MY_THREADS =
-  "Reviews the negotiation threads open against your listings and what each one is waiting on. Uses only free calls.";
+  "Reviews every open negotiation you are part of, as buyer and as seller, and what each one is waiting on. Uses only free calls.";
 
 export const DESCRIPTION_CLOSE_OUT_A_DEAL =
   "Reads a thread's standing offer, seals it if the terms are right, then rates the counterparty. Sealing is irreversible and costs 2,000 credits.";
