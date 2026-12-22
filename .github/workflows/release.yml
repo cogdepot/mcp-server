@@ -1,5 +1,9 @@
 name: release
 
+# The previous release path, kept until `npm run bot -- release` has made its first
+# release (README, "Promoting and tagging"). It does not check the version, the
+# commit or CHANGELOG.md, so it does not honour a "Release order" heading.
+#
 # Promotes develop to main as the bot rather than as a person, so the public
 # release trail on a public repo reads cogdepot-bot[bot].
 #

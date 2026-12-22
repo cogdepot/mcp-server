@@ -76,12 +76,9 @@ name: deploy
 on:
   push:
     tags: ["v*", "production/v*"]
-  # Re-run a deploy for a tag that is already cut. The README names two cases and
-  # both are real: a first-time stack, and a release whose deploy job failed after
-  # publish.yml had already put the version on npm. Without this the only ways
-  # back are deleting and re-pushing the tag, which re-fires a publish that will
-  # fail on a version npm already has, or burning a version number on a bump that
-  # changes no code.
+  # Deploy again from a tag that is already cut: a first-time stack, or a staging
+  # deploy that has to be repeated although its run did not fail. A run that failed
+  # is re-run with `npm run bot -- retry <run id>` instead, as the bot.
   #
   # Run it FROM THE TAG, not from a branch. Every step reads the version out of
   # GITHUB_REF. A hand-started run from a `v*` tag deploys staging only. From a

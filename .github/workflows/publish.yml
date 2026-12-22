@@ -76,8 +76,8 @@ jobs:
         run: node scripts/smoke.mjs
 
       - name: Drift - the API and the bundled snapshot must still agree
-        # This also runs in verify.yml, but not on this path. The release
-        # workflow tags immediately after merging, so publish can start while
+        # This also runs in verify.yml, but not on this path. A release is
+        # tagged immediately after its merge, so publish can start while
         # the main-branch verify is still running - meaning a stale fallback
         # snapshot or an uncovered endpoint could reach npm with the guard
         # green somewhere else. Both checks read the LIVE API, so the only

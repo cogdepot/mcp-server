@@ -763,7 +763,10 @@ and reads a real key. The manual deploy below sets it the same way.
 **To deploy by hand** - a first-time stack, or a release whose deploy job failed and
 could not be re-run (`npm run bot -- retry <run id>` re-runs the failed jobs of a
 failed deploy as the bot, for 30 days after the run started, and a production
-re-run fails again once staging serves a later release) - the same three steps run
+re-run fails again once staging serves a later release), or a production deploy that
+succeeded and has to be repeated, to pick up a changed SSM parameter for example
+(`retry` re-runs only a failed run, `production` refuses a tag that exists, and a run
+that a person starts from the production tag is skipped) - the same three steps run
 locally. Check what is live first:
 
 ```bash

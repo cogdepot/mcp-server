@@ -45,6 +45,16 @@ this release signs in once more afterwards.
     other two, and an unset id never matches. The server refuses to start when
     ChatGPT's client id is set with OAuth unset, or equals the client id or the
     public client id.
+- **Production deploys from a tag of its own.** The release tag `v<version>` still
+  publishes the package, and now deploys staging only. `production/v<version>`, at
+  the same commit, deploys production: only when the release bot started the run,
+  and only after its first step has seen that `v<version>` is that commit and that
+  staging answers with that version.
+- **Releases are made with `npm run bot`.** Its commands `push`, `release`,
+  `production` and `retry` act on GitHub as the release bot, from the operator's
+  machine. A version whose section here has a heading for a required order is held
+  until `--release-order-done` is given. The commands are not part of the published
+  package.
 
 ### Added
 
@@ -70,13 +80,27 @@ this release signs in once more afterwards.
   parameter keeps the stack's value, and nothing sensitive is printed). The
   workflow never reads the secret.
 
+### Fixed
+
+- **`verify:published` reads back the package npm serves.** Run from a checkout of
+  the release, `npx` took the exact version for the package in the current folder
+  and found no command, so every exact try failed whatever npm served, and the
+  `@latest` fallback could answer with the previous version. Each try now runs in an
+  empty temporary folder, only the exact version is requested, and the fallback is
+  gone.
+- **The read-back can wait for npm.** `--wait-minutes=<0 to 60>` polls the registry
+  until it serves the version, and `publish.yml` waits up to 15 minutes. If npm is
+  never seen serving it (exit 2), that is a warning and the registry steps still
+  run. Exit 1 still fails the job before them.
+
 ### Release order
 
 On each stage: (a) cogDepot's Terraform apply, which creates the client, both SSM
 parameters, the secret's read policy, the permissions-boundary allowance and the
 deploy role's permission to attach that policy and read the id; (b) the cogDepot
 API deploy, so the API accepts tokens issued to the new client; (c) this server's
-release. This server's release before (a): ChatGPT cannot sign in or refresh
+release on that stage, the tag `v<version>` for staging and `production/v<version>`
+for production. This server's release before (a): ChatGPT cannot sign in or refresh
 (`400 unauthorized_client`) until a deploy after the apply passes the id in; Claude
 is not affected. Before (b): ChatGPT signs in, but the API refuses every keyed call.
 After the release, a ChatGPT connection made before it holds a refresh token of the

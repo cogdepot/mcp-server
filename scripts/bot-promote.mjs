@@ -24,7 +24,9 @@
  *     moved; and it tags `v<version>` on the merge commit only if that commit's tree
  *     is the sha's tree.
  *
- * Every read comes before the first write, so a refusal changes nothing on GitHub.
+ * Every check that can be made up front comes before the first write, so those
+ * refusals change nothing on GitHub. The pull request is opened before the wait for
+ * its checks, so a refusal after that leaves it open.
  * Run again after a failure part way, it carries on from what exists: an open pull
  * request is reused, a merged one is not merged again, and a missing tag is made.
  *
@@ -256,7 +258,7 @@ async function promote({ parsed, github, now, sleep, boundMs, intervalMs, out })
   const { version, sha, releaseOrderDone } = parsed;
   const tag = `v${version}`;
 
-  // Reads first, so that every refusal leaves GitHub as it was.
+  // Reads first, so that every refusal up to the first write leaves GitHub as it was.
   let packageVersion;
   try {
     const missing = "package.json was not found at that sha, so it is not a commit of this repository";
