@@ -46,11 +46,15 @@ const {
   EXIT_UNREACHED,
   EXIT_WRONG,
   EXPECTED_BINDINGS,
+  MAX_WAIT_MINUTES,
   PACKAGE,
   RETRY_WAIT_MS,
   exactSpec,
+  exitedBeforeAnswering,
+  parseReadbackArguments,
   prepareReadback,
   removeFolder,
+  runFromArguments,
   runReadback,
 } = readback as {
   ATTEMPTS: number;
@@ -58,9 +62,14 @@ const {
   EXIT_UNREACHED: number;
   EXIT_WRONG: number;
   EXPECTED_BINDINGS: string[];
+  MAX_WAIT_MINUTES: number;
   PACKAGE: string;
   RETRY_WAIT_MS: number;
   exactSpec: (version: unknown) => string;
+  exitedBeforeAnswering: (ending: { code?: number | null; signal?: string | null; stderr?: string }) => Error;
+  parseReadbackArguments: (
+    argv: string[],
+  ) => { ok: true; version: string | undefined; waitMinutes: number } | { ok: false; message: string };
   prepareReadback: (
     spec: string,
     options?: { platform?: string; env?: Record<string, string>; parentDir?: string; repoRoot?: string },
@@ -75,16 +84,24 @@ const {
       note?: (line: string) => void;
     },
   ) => Promise<boolean>;
-  runReadback: (options: {
-    version: string;
-    tryOnce: (spec: string) => Promise<Surfaces>;
-    sleep?: (ms: number) => Promise<void>;
-    attempts?: number;
-    waitMs?: number;
-    out?: (line: string) => void;
-    fail?: (line: string) => void;
-  }) => Promise<number>;
+  runReadback: (options: ReadbackOptions & { version: string; waitMinutes?: number }) => Promise<number>;
+  runFromArguments: (options: ReadbackOptions & { argv: string[]; defaultVersion?: () => string }) => Promise<number>;
 };
+
+interface ReadbackOptions {
+  tryOnce: (spec: string) => Promise<Surfaces>;
+  awaitNpm?: (request: { version: string; boundMs: number; out: (line: string) => void }) => Promise<NpmAnswer>;
+  sleep?: (ms: number) => Promise<void>;
+  attempts?: number;
+  waitMs?: number;
+  out?: (line: string) => void;
+  fail?: (line: string) => void;
+}
+
+interface NpmAnswer {
+  served: boolean;
+  missing: string[];
+}
 
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
 const ownVersion = (JSON.parse(readFileSync(join(repositoryRoot, "package.json"), "utf8")) as { version: string })
@@ -498,13 +515,14 @@ describe("the read-back's exit code", () => {
     expect(attemptLine).not.toContain("x".repeat(71));
   });
 
-  it("is 2 and asks for nothing when the version is not one", async () => {
+  it("is 1, not 2, and asks for nothing when the version is not one", async () => {
     const tryOnce = vi.fn();
     const log = recorder();
 
     const code = await runReadback({ version: "latest", tryOnce, sleep, ...log });
 
-    expect(code).toBe(2);
+    expect(code).toBe(EXIT_WRONG);
+    expect(code).toBe(1);
     expect(tryOnce).not.toHaveBeenCalled();
     expect(log.errors.join("\n")).toContain("not a version to read back");
   });
@@ -527,11 +545,353 @@ describe("the read-back's exit code", () => {
   });
 });
 
+describe("the command line", () => {
+  it("reads a version with no option", () => {
+    expect(parseReadbackArguments(["0.12.0"])).toEqual({ ok: true, version: "0.12.0", waitMinutes: 0 });
+  });
+
+  it("reads no version and no option as the defaults", () => {
+    expect(parseReadbackArguments([])).toEqual({ ok: true, version: undefined, waitMinutes: 0 });
+  });
+
+  it("reads the version the same with the option before it and after it", () => {
+    const expected = { ok: true, version: "0.12.0", waitMinutes: 10 };
+
+    expect(parseReadbackArguments(["--wait-minutes=10", "0.12.0"])).toEqual(expected);
+    expect(parseReadbackArguments(["0.12.0", "--wait-minutes=10"])).toEqual(expected);
+  });
+
+  it("reads the option alone, leaving the version to the default", () => {
+    expect(parseReadbackArguments(["--wait-minutes=5"])).toEqual({ ok: true, version: undefined, waitMinutes: 5 });
+  });
+
+  it.each(["0", "1", "9", "10", "59", "60", "07"])("accepts --wait-minutes=%s", (minutes) => {
+    expect(parseReadbackArguments([`--wait-minutes=${minutes}`])).toEqual({
+      ok: true,
+      version: undefined,
+      waitMinutes: Number(minutes),
+    });
+  });
+
+  it.each(["", "61", "99", "100", "-1", "1.5", "1e1", "0x10", "ten", " 5", "5 ", "5m", "+5", "NaN", "Infinity"])(
+    "refuses --wait-minutes=%j",
+    (minutes) => {
+      const parsed = parseReadbackArguments([`--wait-minutes=${minutes}`]);
+
+      expect(parsed.ok).toBe(false);
+      expect(parsed.ok === false && parsed.message).toContain(`from 0 to ${MAX_WAIT_MINUTES}`);
+    },
+  );
+
+  it("refuses the option given twice, even with the same value", () => {
+    const parsed = parseReadbackArguments(["--wait-minutes=5", "--wait-minutes=5"]);
+
+    expect(parsed.ok).toBe(false);
+    expect(parsed.ok === false && parsed.message).toContain("twice");
+  });
+
+  it.each([["--wait-minutes"], ["--wait"], ["--wait-minute=5"], ["-w=5"], ["--help"], ["-1"], ["--", "0.12.0"]])(
+    "refuses the unknown option in %j",
+    (...argv) => {
+      const parsed = parseReadbackArguments(argv);
+
+      expect(parsed.ok).toBe(false);
+      expect(parsed.ok === false && parsed.message).toContain("unknown option");
+    },
+  );
+
+  it("refuses a second version, and says which two", () => {
+    const parsed = parseReadbackArguments(["0.12.0", "0.13.0"]);
+
+    expect(parsed.ok).toBe(false);
+    expect(parsed.ok === false && parsed.message).toContain('"0.12.0"');
+    expect(parsed.ok === false && parsed.message).toContain('"0.13.0"');
+  });
+
+  it("cuts what it echoes back from a long argument", () => {
+    const parsed = parseReadbackArguments([`--${"x".repeat(200)}`]);
+
+    expect(parsed.ok === false && parsed.message.length).toBeLessThan(150);
+  });
+});
+
+describe("running from the command line", () => {
+  const sleep = () => Promise.resolve();
+  const served = (): Promise<NpmAnswer> => Promise.resolve({ served: true, missing: [] });
+
+  function answering(version: string, specs: string[] = []) {
+    return (spec: string) => {
+      specs.push(spec);
+      return Promise.resolve(goodSurfaces(version));
+    };
+  }
+
+  it("reads the version with the option before it and after it, and asks for the same spec", async () => {
+    for (const argv of [
+      ["--wait-minutes=3", "0.12.0"],
+      ["0.12.0", "--wait-minutes=3"],
+    ]) {
+      const specs: string[] = [];
+      const awaitNpm = vi.fn(served);
+
+      const code = await runFromArguments({ argv, tryOnce: answering("0.12.0", specs), awaitNpm, sleep, ...recorder() });
+
+      expect(code).toBe(0);
+      expect(specs).toEqual([`${PACKAGE}@0.12.0`]);
+      expect(awaitNpm).toHaveBeenCalledTimes(1);
+      expect(awaitNpm.mock.calls[0]?.[0]).toMatchObject({ version: "0.12.0", boundMs: 3 * 60_000 });
+    }
+  });
+
+  it("takes the default version when none is given, and never asks for it when one is", async () => {
+    const defaultVersion = vi.fn(() => "0.12.0");
+    const specs: string[] = [];
+
+    const first = await runFromArguments({ argv: [], defaultVersion, tryOnce: answering("0.12.0", specs), sleep, ...recorder() });
+    expect(first).toBe(0);
+    expect(specs).toEqual([`${PACKAGE}@0.12.0`]);
+    expect(defaultVersion).toHaveBeenCalledTimes(1);
+
+    defaultVersion.mockClear();
+    const second = await runFromArguments({
+      argv: ["0.13.0"],
+      defaultVersion,
+      tryOnce: answering("0.13.0", specs),
+      sleep,
+      ...recorder(),
+    });
+    expect(second).toBe(0);
+    expect(specs.at(-1)).toBe(`${PACKAGE}@0.13.0`);
+    expect(defaultVersion).not.toHaveBeenCalled();
+  });
+
+  it("is 1 for a refused option value, before anything is asked of npm or of npx", async () => {
+    const tryOnce = vi.fn();
+    const awaitNpm = vi.fn();
+    const log = recorder();
+
+    const code = await runFromArguments({ argv: ["0.12.0", "--wait-minutes=61"], tryOnce, awaitNpm, sleep, ...log });
+
+    expect(code).toBe(EXIT_WRONG);
+    expect(code).toBe(1);
+    expect(tryOnce).not.toHaveBeenCalled();
+    expect(awaitNpm).not.toHaveBeenCalled();
+    expect(log.errors.join("\n")).toContain("--wait-minutes takes a whole number of minutes from 0 to 60");
+    expect(log.lines).toEqual([]);
+  });
+
+  it.each([
+    [["0.12.0", "--wait=5"]],
+    [["0.12.0", "0.13.0"]],
+    [["0.12.0", "--wait-minutes=1", "--wait-minutes=2"]],
+    [["latest"]],
+    [["0.12.0 && echo pwned"]],
+  ])("is 1 for the refused command line %j", async (argv) => {
+    const tryOnce = vi.fn();
+    const awaitNpm = vi.fn();
+
+    const code = await runFromArguments({ argv, tryOnce, awaitNpm, sleep, ...recorder() });
+
+    expect(code).toBe(1);
+    expect(tryOnce).not.toHaveBeenCalled();
+    expect(awaitNpm).not.toHaveBeenCalled();
+  });
+
+  it("is 1 when there is neither a version nor a default to read", async () => {
+    const tryOnce = vi.fn();
+    const log = recorder();
+
+    const code = await runFromArguments({ argv: ["--wait-minutes=2"], tryOnce, sleep, ...log });
+
+    expect(code).toBe(1);
+    expect(tryOnce).not.toHaveBeenCalled();
+    expect(log.errors.join("\n")).toContain("not a version to read back");
+  });
+});
+
+describe("waiting for npm before the read-back", () => {
+  const sleep = () => Promise.resolve();
+
+  it("asks npm first, with the bound in milliseconds, and only then starts the first try", async () => {
+    const order: string[] = [];
+    const awaitNpm = vi.fn(() => {
+      order.push("npm");
+      return Promise.resolve({ served: true, missing: [] });
+    });
+
+    const code = await runReadback({
+      version: "0.12.0",
+      waitMinutes: 10,
+      awaitNpm,
+      tryOnce: () => {
+        order.push("npx");
+        return Promise.resolve(goodSurfaces("0.12.0"));
+      },
+      sleep,
+      ...recorder(),
+    });
+
+    expect(code).toBe(0);
+    expect(order).toEqual(["npm", "npx"]);
+    expect(awaitNpm.mock.calls[0]?.[0]).toMatchObject({ version: "0.12.0", boundMs: 600_000 });
+  });
+
+  it("does not ask npm at all with no wait, so today's behaviour stays", async () => {
+    const awaitNpm = vi.fn();
+
+    const code = await runReadback({
+      version: "0.12.0",
+      waitMinutes: 0,
+      awaitNpm,
+      tryOnce: () => Promise.resolve(goodSurfaces("0.12.0")),
+      sleep,
+      ...recorder(),
+    });
+
+    expect(code).toBe(0);
+    expect(awaitNpm).not.toHaveBeenCalled();
+  });
+
+  it("is 2 when the bound passes, says could not check and names what was still missing, and never starts npx", async () => {
+    const tryOnce = vi.fn();
+    const log = recorder();
+
+    const code = await runReadback({
+      version: "0.12.0",
+      waitMinutes: 5,
+      awaitNpm: () =>
+        Promise.resolve({ served: false, missing: ["the tarball (HTTP 404)", "dist-tags.latest at 0.12.0 or newer (it is 0.11.0)"] }),
+      tryOnce,
+      sleep,
+      ...log,
+    });
+
+    expect(code).toBe(EXIT_UNREACHED);
+    expect(code).toBe(2);
+    expect(tryOnce).not.toHaveBeenCalled();
+    const said = log.errors.join("\n");
+    expect(said).toContain("could not check");
+    expect(said).toContain("5 minute(s)");
+    expect(said).toContain("the tarball (HTTP 404)");
+    expect(said).toContain("dist-tags.latest at 0.12.0 or newer (it is 0.11.0)");
+    expect(said).toContain("Nothing was proven either way.");
+  });
+
+  it("is 1, not 2, when npm served it and it then never answers in three tries", async () => {
+    const specs: string[] = [];
+    const sleeper = vi.fn(sleep);
+    const log = recorder();
+
+    const code = await runReadback({
+      version: "0.12.0",
+      waitMinutes: 5,
+      awaitNpm: () => Promise.resolve({ served: true, missing: [] }),
+      tryOnce: (spec) => {
+        specs.push(spec);
+        return Promise.reject(new Error("exited 127 before answering"));
+      },
+      sleep: sleeper,
+      ...log,
+    });
+
+    expect(code).toBe(1);
+    expect(specs).toEqual(Array(ATTEMPTS).fill(`${PACKAGE}@0.12.0`));
+    expect(sleeper).toHaveBeenCalledTimes(ATTEMPTS - 1);
+    expect(log.errors.join("\n")).toContain("npm serves");
+    expect(log.errors.join("\n")).not.toContain("Nothing was proven either way.");
+  });
+
+  it.each([
+    ["exits before answering", () => Promise.reject(exitedBeforeAnswering({ code: 0, stderr: "" }))],
+    ["writes something that is not JSON", () => Promise.reject(new Error("non-JSON on stdout, which corrupts the stream: oops"))],
+    ["times out", () => Promise.reject(new Error("timed out after 180s (stderr: )"))],
+    ["answers with nothing", () => Promise.resolve(undefined as unknown as Surfaces)],
+  ])("is 1 for a package that npm serves and that %s", async (_name, attempt) => {
+    const code = await runReadback({
+      version: "0.12.0",
+      waitMinutes: 1,
+      awaitNpm: () => Promise.resolve({ served: true, missing: [] }),
+      tryOnce: attempt,
+      sleep,
+      ...recorder(),
+    });
+
+    expect(code).toBe(1);
+  });
+
+  it("is still 2 for a package that never answers when nobody waited for npm", async () => {
+    const code = await runReadback({
+      version: "0.12.0",
+      tryOnce: () => Promise.reject(new Error("exited 127 before answering")),
+      sleep,
+      ...recorder(),
+    });
+
+    expect(code).toBe(2);
+  });
+
+  it("is 1 when npm served it and it answers with something wrong, as without a wait", async () => {
+    const code = await runReadback({
+      version: "0.12.0",
+      waitMinutes: 1,
+      awaitNpm: () => Promise.resolve({ served: true, missing: [] }),
+      tryOnce: () => Promise.resolve(goodSurfaces("0.11.0")),
+      sleep,
+      ...recorder(),
+    });
+
+    expect(code).toBe(1);
+  });
+
+  it("refuses to wait without a way to ask npm, rather than skipping the wait", async () => {
+    await expect(
+      runReadback({
+        version: "0.12.0",
+        waitMinutes: 1,
+        tryOnce: () => Promise.resolve(goodSurfaces("0.12.0")),
+        sleep,
+        ...recorder(),
+      }),
+    ).rejects.toThrow(/awaitNpm/);
+  });
+});
+
+describe("a child that ended before it answered", () => {
+  it("is an error for a nonzero exit, naming the code", () => {
+    expect(exitedBeforeAnswering({ code: 127, signal: null, stderr: "not found" }).message).toBe(
+      "exited 127 before answering (stderr: not found)",
+    );
+  });
+
+  it("is an error for a clean exit too, which used to settle nothing", () => {
+    expect(exitedBeforeAnswering({ code: 0, signal: null, stderr: "" }).message).toBe(
+      "exited 0 before answering (stderr: )",
+    );
+  });
+
+  it("is an error for a signal, naming it", () => {
+    expect(exitedBeforeAnswering({ code: null, signal: "SIGTERM", stderr: "" }).message).toBe(
+      "was ended by SIGTERM before answering (stderr: )",
+    );
+  });
+
+  it("is an error when it says neither how it ended", () => {
+    expect(exitedBeforeAnswering({ code: null, signal: null }).message).toBe("ended before answering (stderr: )");
+  });
+
+  it("keeps only the end of a long stderr", () => {
+    const message = exitedBeforeAnswering({ code: 1, signal: null, stderr: `${"a".repeat(1000)}END` }).message;
+
+    expect(message.endsWith("END)")).toBe(true);
+    expect(message.length).toBeLessThan(400);
+  });
+});
+
 describe("the script that runs the read-back", () => {
   // Everything above tests the module. The fix itself is wiring in
   // scripts/verify-published.mjs that no import reaches: the folder handed to
   // spawn, a fresh folder for every try that is removed whatever the try did,
-  // and the exit code taken from runReadback. A text assertion rather than a
+  // and the exit code taken from runFromArguments. A text assertion rather than a
   // run, the tactic user-agent.test.ts uses for scripts/smoke.mjs, because
   // running the script means running npx against the registry. Comments are
   // stripped first: the header names the fallback that was retired.
@@ -549,8 +909,23 @@ describe("the script that runs the read-back", () => {
     );
   });
 
-  it("exits with the code runReadback returns, and names no other spec", () => {
-    expect(script).toMatch(/process\.exit\(await runReadback\(\{[^}]*\btryOnce\b[^}]*\}\)\)/);
+  it("exits with the code runFromArguments returns, and names no other spec", () => {
+    expect(script).toMatch(/process\.exit\(await runFromArguments\(\{[^}]*\btryOnce\b[^}]*\}\)\)/);
     expect(script).not.toContain("latest");
+  });
+
+  it("reads the version and the option from the command line after the script's name", () => {
+    expect(script).toMatch(/argv: process\.argv\.slice\(2\)/);
+  });
+
+  it("asks the real registry with the real fetch, a monotonic clock and a real sleep", () => {
+    expect(script).toMatch(
+      /waitForPropagation\(\{[^}]*fetch: globalThis\.fetch,[^}]*now: \(\) => performance\.now\(\),[^}]*sleep: sleepFor,[^}]*\}\)/,
+    );
+  });
+
+  it("settles a try when the child ends in any way, by the rule the module tests", () => {
+    expect(script).toMatch(/child\.on\("close", \(code, signal\) => \{[^}]*exitedBeforeAnswering\(\{ code, signal, stderr \}\)/);
+    expect(script).not.toContain('child.on("exit"');
   });
 });

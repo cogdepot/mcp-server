@@ -2,8 +2,9 @@
  * Checks that the version npm actually serves is the one this repository meant
  * to ship.
  *
- *   node scripts/verify-published.mjs           # version from package.json
+ *   node scripts/verify-published.mjs                          # version from package.json
  *   node scripts/verify-published.mjs 0.7.0
+ *   node scripts/verify-published.mjs 0.7.0 --wait-minutes=10  # in either order
  *
  * Everything else in this repository tests the SOURCE. This installs the
  * published tarball by name and version, the way a stranger's client does, and
@@ -20,12 +21,18 @@
  * tools are not advertised without one, and every assertion here reads a
  * tools/list response, which is built before any request leaves the process.
  *
- * Exit codes: 0 the published package is what was intended, 1 it is not, 2 the
- * check could not be completed.
+ * `--wait-minutes=<n>` (a whole number from 0 to 60, default 0) first polls the
+ * npm registry until it serves the version, for at most that long, before any
+ * `npx` is started. See scripts/npm-propagation.mjs.
  *
- * The decision (the tries, the checks, the exit code) and the command that is
- * run live in scripts/published-readback.mjs; this file starts the real `npx`
- * and exits with the answer.
+ * Exit codes: 0 the published package is what was intended; 1 it is not, or the
+ * wait saw npm serve it and it does not start, or the command line was refused;
+ * 2 nothing was proven either way: npm did not serve it within the wait or, with
+ * no wait, it never answered.
+ *
+ * The decision (the arguments, the wait, the tries, the checks, the exit code) and
+ * the command that is run live in scripts/published-readback.mjs; this file
+ * starts the real `npx`, asks the real registry and exits with the answer.
  *
  * Only the exact `name@version` is ever requested, and it is requested from an
  * empty temporary folder, never from here. In a checkout of the release `npx`
@@ -39,7 +46,14 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 
-import { prepareReadback, removeFolder, runReadback } from "./published-readback.mjs";
+import { waitForPropagation } from "./npm-propagation.mjs";
+import {
+  exitedBeforeAnswering,
+  prepareReadback,
+  removeFolder,
+  runFromArguments,
+  sleepFor,
+} from "./published-readback.mjs";
 
 const TRY_TIMEOUT_MS = 180_000;
 
@@ -109,11 +123,12 @@ function listTools({ command, args, cwd, env, shell }) {
       clearTimeout(timer);
       reject(err);
     });
-    child.on("exit", (code) => {
+    // `close`, not `exit`: it follows the last of the child's output, so an answer
+    // that arrived just before the end is not lost to this. Whatever way the child
+    // ended, if it has not answered by now the try is over (a no-op once settled).
+    child.on("close", (code, signal) => {
       clearTimeout(timer);
-      if (code !== 0 && code !== null) {
-        reject(new Error(`exited ${code} before answering (stderr: ${stderr.slice(-300)})`));
-      }
+      reject(exitedBeforeAnswering({ code, signal, stderr }));
     });
 
     send({
@@ -139,7 +154,20 @@ async function tryOnce(spec) {
   }
 }
 
-const version =
-  process.argv[2] ?? JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+function readOwnVersion() {
+  return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+}
 
-process.exit(await runReadback({ version, tryOnce }));
+/** Asks the real registry, with the real clock. `performance.now()` is monotonic. */
+function awaitNpm({ version, boundMs, out }) {
+  return waitForPropagation({
+    version,
+    boundMs,
+    fetch: globalThis.fetch,
+    now: () => performance.now(),
+    sleep: sleepFor,
+    out,
+  });
+}
+
+process.exit(await runFromArguments({ argv: process.argv.slice(2), defaultVersion: readOwnVersion, tryOnce, awaitNpm }));

@@ -2,11 +2,12 @@
  * The published read-back's building blocks, with nothing in this file that
  * starts `npx` or reaches the network, so a test can drive every path of it.
  *
- * scripts/verify-published.mjs is the thin caller: it supplies the one function
- * that really runs `npx` and a real sleep, and exits with the answer
- * `runReadback` returns. What the read-back DECIDES lives here - how many tries
- * it makes, what it checks on an answer, which of three exit codes it returns -
- * and so does everything that builds the command it runs.
+ * scripts/verify-published.mjs is the thin caller: it supplies the functions
+ * that really run `npx` and ask the registry, and exits with the answer
+ * `runFromArguments` returns. What the read-back DECIDES lives here - what its
+ * arguments mean, whether it waits for npm first, how many tries it makes, what it
+ * checks on an answer, which of three exit codes it returns - and so does
+ * everything that builds the command it runs.
  *
  * Why the command runs in an empty folder of its own. `npx` treats an exact
  * `name@version` that equals the package in the CURRENT folder as already
@@ -31,10 +32,23 @@ export const EXPECTED_BINDINGS = ["JSONRPC", "HTTP+JSON", "https://cogdepot.com/
 
 /** The read-back answered and what it found is what was meant to ship. */
 export const EXIT_OK = 0;
-/** The read-back answered and at least one thing it found is wrong. */
+/**
+ * Something is wrong and the job must fail: the package answered and a check
+ * failed, npm serves the version and it never answers, or the command line was
+ * refused (a mistyped option must not become a warning).
+ */
 export const EXIT_WRONG = 1;
-/** The read-back never got an answer, so nothing was proven either way. */
+/**
+ * Nothing was proven either way: npm was never seen serving the version. With a
+ * wait, npm did not serve it within the bound, and a package that npm DOES serve
+ * and that does not start is exit 1. With no wait nothing tells the two apart, so
+ * a package that never answers is exit 2 whether or not npm served it.
+ */
 export const EXIT_UNREACHED = 2;
+
+/** The most `--wait-minutes` accepts, so a typo cannot park a job for a day. */
+export const MAX_WAIT_MINUTES = 60;
+const WAIT_OPTION = "--wait-minutes";
 
 /** Tries at the exact spec. npm's CDN serves a new version a little after publish returns. */
 export const ATTEMPTS = 3;
@@ -64,6 +78,62 @@ export function exactSpec(version) {
     throw new Error(`not a version to read back: ${JSON.stringify(version)}`);
   }
   return `${PACKAGE}@${version}`;
+}
+
+/**
+ * Reads the command line: at most one version, and `--wait-minutes=<n>` before
+ * or after it. Returns `{ ok: true, version, waitMinutes }` (the version is
+ * undefined when none was given) or `{ ok: false, message }`.
+ *
+ * Strict on purpose. This runs in a release job where a mistyped option that is
+ * quietly ignored is a check that did not run, so anything that is not exactly
+ * one of the two accepted shapes is refused: an unknown option, the option twice,
+ * a value that is not a whole number from 0 to 60, a second version.
+ */
+export function parseReadbackArguments(argv) {
+  let version;
+  let waitMinutes;
+  for (const raw of argv) {
+    const argument = String(raw);
+    if (argument.startsWith(`${WAIT_OPTION}=`)) {
+      const value = argument.slice(WAIT_OPTION.length + 1);
+      if (waitMinutes !== undefined) {
+        return { ok: false, message: `${WAIT_OPTION} was given twice` };
+      }
+      if (!/^\d{1,2}$/.test(value) || Number(value) > MAX_WAIT_MINUTES) {
+        return {
+          ok: false,
+          message: `${WAIT_OPTION} takes a whole number of minutes from 0 to ${MAX_WAIT_MINUTES}, got ${JSON.stringify(value.slice(0, 40))}`,
+        };
+      }
+      waitMinutes = Number(value);
+    } else if (argument.startsWith("-")) {
+      return {
+        ok: false,
+        message: `unknown option ${JSON.stringify(argument.slice(0, 40))}; the only option is ${WAIT_OPTION}=<n>`,
+      };
+    } else if (version !== undefined) {
+      return {
+        ok: false,
+        message: `one version at most, got ${JSON.stringify(version.slice(0, 40))} and ${JSON.stringify(argument.slice(0, 40))}`,
+      };
+    } else {
+      version = argument;
+    }
+  }
+  return { ok: true, version, waitMinutes: waitMinutes ?? 0 };
+}
+
+/**
+ * The error for a child that ended before it answered. Every way of ending
+ * counts, a clean exit and a signal included: a child that exits 0 without ever
+ * answering has not answered, and a try that never settles is a hung job.
+ */
+export function exitedBeforeAnswering({ code, signal, stderr }) {
+  const tail = String(stderr ?? "").slice(-300);
+  if (signal) return new Error(`was ended by ${signal} before answering (stderr: ${tail})`);
+  if (typeof code === "number") return new Error(`exited ${code} before answering (stderr: ${tail})`);
+  return new Error(`ended before answering (stderr: ${tail})`);
 }
 
 function isInside(parent, candidate) {
@@ -224,15 +294,27 @@ export function checkSurfaces(surfaces, version, out) {
  * The read-back, start to finish, as an exit code:
  *
  *   EXIT_OK        the exact version answered and passed every check
- *   EXIT_WRONG     it answered and a check failed
- *   EXIT_UNREACHED it never answered in `attempts` tries, or `version` is not one
+ *   EXIT_WRONG     it answered and a check failed; or npm was seen serving it and
+ *                  it never answered in `attempts` tries; or `version` is not one
+ *   EXIT_UNREACHED npm was never seen serving it: `waitMinutes` passed first, or
+ *                  (with no wait, which cannot tell a release npm does not serve
+ *                  yet from one that does not start) it never answered in
+ *                  `attempts` tries
  *
- * `tryOnce` and `sleep` are the only things that touch the outside, so a test
- * passes fakes for both and asserts each code without `npx` or the network.
+ * With `waitMinutes` above 0, `awaitNpm({ version, boundMs, out })` is asked
+ * first, before any `npx`, and resolves `{ served, missing }`. A version npm has
+ * been seen serving is a fact the tries then cannot undo, which is what makes
+ * "never answered" a defect of the package rather than of timing.
+ *
+ * `tryOnce`, `awaitNpm` and `sleep` are the only things that touch the outside,
+ * so a test passes fakes for them and asserts each code without `npx` or the
+ * network.
  */
 export async function runReadback({
   version,
   tryOnce,
+  waitMinutes = 0,
+  awaitNpm,
   sleep = sleepFor,
   attempts = ATTEMPTS,
   waitMs = RETRY_WAIT_MS,
@@ -244,12 +326,33 @@ export async function runReadback({
     spec = exactSpec(version);
   } catch (error) {
     fail(`verify-published: ${error.message}`);
-    return EXIT_UNREACHED;
+    return EXIT_WRONG;
+  }
+  if (waitMinutes > 0 && typeof awaitNpm !== "function") {
+    throw new TypeError("waiting for npm needs an awaitNpm function");
   }
   out(`\nverify-published: ${spec}\n`);
 
+  let npmServesIt = false;
+  if (waitMinutes > 0) {
+    out(`  ..    waiting up to ${waitMinutes} minute(s) for npm to serve it`);
+    const waited = await awaitNpm({ version, boundMs: waitMinutes * 60_000, out });
+    if (!waited.served) {
+      fail(`verify-published: could not check ${spec}: npm did not serve it within ${waitMinutes} minute(s).`);
+      fail(`Still missing: ${waited.missing.join("; ")}.`);
+      fail("Nothing was proven either way.");
+      return EXIT_UNREACHED;
+    }
+    npmServesIt = true;
+  }
+
   const surfaces = await awaitAnswer({ spec, tryOnce, sleep, attempts, waitMs, out });
   if (surfaces === undefined) {
+    if (npmServesIt) {
+      fail(`verify-published: npm serves ${spec} and it did not answer in ${attempts} tries.`);
+      fail("A package that is served and does not start is the defect this check exists for.");
+      return EXIT_WRONG;
+    }
     fail(`verify-published: ${spec} did not answer in ${attempts} tries.`);
     fail("Nothing was proven either way.");
     return EXIT_UNREACHED;
@@ -266,4 +369,25 @@ export async function runReadback({
   }
   out(`verify-published: OK - ${spec} advertises what this repository built.`);
   return EXIT_OK;
+}
+
+/**
+ * Reads `argv` (the arguments after the script's name) and runs the read-back.
+ * A command line that is refused exits 1 before anything is asked of npm.
+ *
+ * `defaultVersion()` supplies the version when none was given; it is a function
+ * so that a version on the command line never needs the file it reads.
+ */
+export async function runFromArguments({ argv, defaultVersion = () => undefined, fail = console.error, ...rest }) {
+  const parsed = parseReadbackArguments(argv);
+  if (!parsed.ok) {
+    fail(`verify-published: ${parsed.message}`);
+    return EXIT_WRONG;
+  }
+  return runReadback({
+    version: parsed.version ?? defaultVersion(),
+    waitMinutes: parsed.waitMinutes,
+    fail,
+    ...rest,
+  });
 }

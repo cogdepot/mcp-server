@@ -1059,15 +1059,35 @@ advertises, because a publish can succeed and still ship the wrong thing - a
 stale `dist/`, a `files` list that omits a module, a build carrying the previous
 commit's output. It cannot prevent a bad release, only make one loud instead of
 silent; npm allows no free unpublish, so the remedy is always a follow-up
-version. Run it by hand with `npm run verify:published [version]`.
+version. Run it by hand with `npm run verify:published -- [version]`.
 
 It asks npm for exactly `@cogdepot/mcp-server@<version>` and nothing else, three
 tries 20 seconds apart, each from a fresh empty temporary folder that is removed
 afterwards. The folder matters: run from a checkout of the release, `npx` takes the
 exact spec for the package in the current folder, finds it "installed" and finds
-no command, so every try would fail whatever npm served. Exit `0` means the version
-answered and passed every check, `1` that it answered and a check failed, `2` that
-it never answered and nothing was proven either way.
+no command, so every try would fail whatever npm served.
+
+`npm run verify:published -- [version] [--wait-minutes=<n>]` takes the version and
+the option in either order. Keep the `--`: without it npm takes `--wait-minutes` as
+its own setting, and the script runs with no wait and never sees the option.
+`--wait-minutes` is a whole number from 0 to 60 and defaults to 0, which starts the
+three tries straight away. With a number above 0 it first
+polls the npm registry every 20 seconds, for at most that long, until the version's
+tarball answers 200 and `dist-tags.latest` is the version or a newer one (so a late
+re-run of an older release does not wait for nothing), and only then starts the
+tries. Each request has its own timeout and a network error counts as "not yet", so
+the wait ends within one request timeout of its bound. Anything else on the command
+line is refused: an unknown option, a value outside 0 to 60, the option twice, a
+second version, or a version that is not `x.y.z` (a suffix such as `-rc.1` is allowed).
+
+Exit `0` means the version answered and passed every check. Exit `1` means the
+package is wrong or the invocation is: it answered and a check failed, the registry
+was seen serving it and it then never answered in three tries (it exits before
+answering, writes something that is not JSON, or times out - npm serves it and it
+does not start), or the command line was refused. Exit `2` means npm was never
+seen serving it, so nothing was proven either way: the wait ran out and says what
+was still missing, or, with no wait, the three tries never got an answer, which
+cannot tell a release npm does not serve yet from a package that does not start.
 
 **To re-run a publish for a tag that is already cut**, dispatch `publish.yml`
 from the tag:
