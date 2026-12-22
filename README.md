@@ -809,6 +809,10 @@ error surfaces there rather than on the name agents are connected to.
 
 ## Development
 
+Working on this repository needs a newer Node than running the package does:
+vitest, which runs the tests, declares `^22.12.0 || ^24.0.0 || >=26.0.0`, while
+the published package's `engines` field asks for Node 20 or later.
+
 ```bash
 npm install
 npm run verify:local  # version check, typecheck, unit tests, and the networked guards below
