@@ -923,6 +923,17 @@ Nothing in this repository writes to SSM. Creating a parameter is a deliberate
 act performed once, by a person, with the key in front of them; the runner only
 reads.
 
+The release tool's key is the one that is not in the parameter store. The private key
+of the release GitHub App sits encrypted on the operator's own machine, in
+`.cogdepot/release-app-key.dpapi` under the home folder, protected with Windows
+DPAPI so that only that Windows user can decrypt it, and `scripts/bot-token.mjs` is
+the only code that reads that file. It decrypts the file in memory, signs a request that is
+valid for a few minutes, and trades that for an installation token limited to this
+one repository and the permissions the caller names. The key and the token are never
+written, logged or passed as an argument, and the reader refuses to run off Windows.
+It is not the only release key: the `release` workflow signs in from the repository
+secret `RELEASE_APP_PRIVATE_KEY`, so a rotation or a revocation has to account for both.
+
 ## Branches
 
 | Branch | Purpose |
