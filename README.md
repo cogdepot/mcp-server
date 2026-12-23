@@ -1178,7 +1178,7 @@ has to be live first, and `release` and `production` refuse it until
 once per stage: to `release` when that something is live on staging, and to
 `production` when it is live on production, since a yes for staging does not cover
 production. The option with no such heading is refused too, so that it never means
-nothing. The next release
+nothing. Version 0.12.0
 carries one: the change that signs ChatGPT in as its own client must not be
 released, on either stage, before cogDepot's Terraform apply and cogDepot's API
 deploy are live on that stage (see the paragraph "Release order for ChatGPT's own

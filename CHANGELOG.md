@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 - 2026-12-23
 
 The hosted server signs ChatGPT in as a Cognito client of its own, a confidential
 one the server authenticates with a secret, instead of the public client Claude
