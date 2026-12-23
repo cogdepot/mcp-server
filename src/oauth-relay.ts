@@ -9,6 +9,12 @@
  * server's `/oauth/callback`, which checks the state and then redirects to the
  * app with Cognito's `code` (or `error`), the app's own `state`, and `iss`.
  *
+ * Each allowlisted app signs in as a Cognito client of its own (see
+ * cognitoClientFor): Claude as the shared public one, ChatGPT as a confidential
+ * one whose secret the relay holds and presents after checking the app's own
+ * assertion. Cognito binds a refresh token to the client it was issued to, so a
+ * token issued for one app cannot be redeemed as the other.
+ *
  * Nothing is stored: the app's redirect and state ride inside the signed state.
  * The only memory is two per-container caches, of state nonces and assertion
  * `jti`s already used. They stop a replay that reaches the same container; a
@@ -81,6 +87,76 @@ export function oauthStateKey(): string | undefined {
 
 export function resetOAuthStateKeyForTesting(): void {
   stateKey = undefined;
+}
+
+let chatgptClientSecret: string | undefined;
+
+/**
+ * ChatGPT's Cognito client secret, trimmed, or undefined when it cannot be one:
+ * unset, blank, or a placeholder value. Undefined leaves ChatGPT's client
+ * unusable (see cognitoClientFor), which refuses ChatGPT and touches no one else.
+ */
+export function normalizeChatGptClientSecret(raw: string | undefined): string | undefined {
+  const value = raw?.trim();
+  if (!value || value === STATE_KEY_PLACEHOLDER) return undefined;
+  return value;
+}
+
+/** Sets ChatGPT's client secret for this process. Never logged. */
+export function setOAuthChatGptClientSecret(raw: string | undefined): void {
+  chatgptClientSecret = normalizeChatGptClientSecret(raw);
+}
+
+/** ChatGPT's client secret, or undefined when it is not loaded. */
+export function oauthChatGptClientSecret(): string | undefined {
+  return chatgptClientSecret;
+}
+
+export function resetOAuthChatGptClientSecretForTesting(): void {
+  chatgptClientSecret = undefined;
+}
+
+/**
+ * The Cognito client an allowlisted app is signed in as, or why it cannot be.
+ *
+ * - `ready` with no secret: the app's client is the public one. Claude.
+ * - `ready` with a secret: the app's client is a confidential one of its own,
+ *   and the relay authenticates to Cognito with the secret. ChatGPT.
+ * - `not_configured`: the app's own client has no id. The app is refused
+ *   (`unauthorized_client`); it is never mapped to the public client instead,
+ *   which would put both apps' tokens on one client again.
+ * - `secret_unavailable`: the id is set but the secret is not loaded (its SSM
+ *   read failed, or has not happened yet). Refused as temporary, so an app does
+ *   not throw away a good refresh token over a read that may succeed shortly.
+ */
+export type CognitoClient =
+  | { readonly status: "ready"; readonly clientId: string; readonly secret?: string }
+  | { readonly status: "not_configured" }
+  | { readonly status: "secret_unavailable" };
+
+/**
+ * Resolves an allowlisted app to its Cognito client. The only place that decides
+ * which client an app is signed in as, and the only place the secret is read
+ * into a result, so the two legs cannot disagree.
+ */
+export function cognitoClientFor(
+  app: AllowlistedClient,
+  clients: { readonly publicClientId: string; readonly chatgptClientId: string | undefined },
+  secret: string | undefined,
+): CognitoClient {
+  if (app.cognitoClient === "public") return { status: "ready", clientId: clients.publicClientId };
+  if (!clients.chatgptClientId) return { status: "not_configured" };
+  if (secret === undefined) return { status: "secret_unavailable" };
+  return { status: "ready", clientId: clients.chatgptClientId, secret };
+}
+
+/**
+ * The `Authorization: Basic` value Cognito's client_secret_basic expects for a
+ * confidential client: base64 of `id:secret`. Built here, after the app's own
+ * assertion has verified, and never from anything the caller sent.
+ */
+export function basicClientCredential(clientId: string, secret: string): string {
+  return `Basic ${Buffer.from(`${clientId}:${secret}`, "utf8").toString("base64")}`;
 }
 
 /** What the signed state carries. Short keys: it travels in two URLs. */

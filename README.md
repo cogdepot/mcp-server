@@ -92,7 +92,9 @@ The `COGDEPOT_OAUTH_*` variables are for the **remote HTTP server only** (`npm r
 |---|---|---|
 | `COGDEPOT_OAUTH_ISSUER` | no | The Cognito user-pool issuer whose access tokens the remote server accepts, e.g. `https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXX`. https only |
 | `COGDEPOT_OAUTH_CLIENT_ID` | no | The app-client id a presented token's `client_id` claim must equal - the binding that stands in for the absent `aud` on a Cognito access token |
-| `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID` | no | A second, public app client (no secret, PKCE) that an allowlisted app's published client id is mapped to on `/oauth/authorize` and `/oauth/token`; a token issued to it is accepted too. It turns the allowlist on only together with a state key (relay mode); alone, the allowlist is off and only that token acceptance changes; unset, nothing changes. Set with OAuth unset is refused at startup |
+| `COGDEPOT_OAUTH_PUBLIC_CLIENT_ID` | no | A second, public app client (no secret, PKCE) that Claude's published client id is mapped to on `/oauth/authorize` and `/oauth/token`; a token issued to it is accepted too. It turns the allowlist on only together with a state key (relay mode); alone, the allowlist is off and only that token acceptance changes; unset, nothing changes. Set with OAuth unset is refused at startup |
+| `COGDEPOT_OAUTH_CHATGPT_CLIENT_ID` | no | ChatGPT's own confidential app client, which ChatGPT's published client id is mapped to on `/oauth/authorize` and `/oauth/token`, so a token issued for one app cannot be refreshed as the other; a token issued to it is accepted too. It must differ from `COGDEPOT_OAUTH_CLIENT_ID` and the public client id, and is refused at startup otherwise, and with OAuth unset. Unset, ChatGPT cannot sign in: it is refused with `400 unauthorized_client` and is never mapped to the public client. Claude is not affected either way |
+| `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET` | no | That client's secret, as a value, for a local remote server. The relay presents it to Cognito, after it has verified ChatGPT's signed client assertion, and never to anyone else. Empty or `PLACEHOLDER_SET_MANUALLY` means none. Never logged. The hosted server takes `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM` instead |
 | `COGDEPOT_OAUTH_RESOURCE` | no | This server's own resource identifier, published in the protected-resource-metadata document a `401` points clients at. https only |
 | `COGDEPOT_OAUTH_SCOPES` | no | Space- or comma-separated scopes advertised as available, e.g. `cogdepot/read cogdepot/trade:finalize`. Advertised only; cogDepot itself is the authority on which scope each action requires |
 | `COGDEPOT_OAUTH_STATE_KEY` | no | The OAuth relay's state key, as a value, for a local remote server: at least 32 characters, which turn on relay mode (the relay's own callback, below) where a public client id is also set. Shorter, empty or Terraform's `PLACEHOLDER_SET_MANUALLY` means no key, and relay mode stays off. Never logged. The hosted server takes `COGDEPOT_OAUTH_STATE_KEY_PARAM` instead |
@@ -121,6 +123,18 @@ containers that start after it (a deploy that updates the function starts fresh
 ones). While old and new keys are both live, a sign-in that starts on one
 container and returns to another can be refused. Without relay mode the
 published-identity allowlist is off (see [Remote server](#remote-server)).
+
+ChatGPT's client secret is loaded the same way, in parallel with the state key and
+independently of it. `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM` names the
+SecureString `/cogdepot/<stage>/cognito_agent_chatgpt_client_secret`, set by the
+template only once the stack parameter `OAuthChatGptClientId` is non-empty. A
+failed read does not fail the request either: it is logged with the parameter's
+name and the error's name (never the secret), retried a minute later, and until it
+succeeds ChatGPT is refused with `503 temporarily_unavailable` on both legs, so the
+app keeps a good refresh token rather than discarding it over a read that may
+succeed shortly. Nothing else changes: Claude, own-client OAuth and the keyless
+tools answer as before. A read that returns nothing usable (empty, or the
+placeholder) is logged once and not read again until the container restarts.
 
 ## Tools
 
@@ -422,17 +436,30 @@ names.
   ChatGPT needs no option chosen: it uses this identity on its own when the
   server advertises the `iss` support below.
 
+**Each app signs in as a Cognito client of its own.** Claude is mapped to the
+public app client; ChatGPT to a confidential one (`COGDEPOT_OAUTH_CHATGPT_CLIENT_ID`)
+whose secret only this server holds. Cognito binds a refresh token to the client it
+was issued to, so a token issued for one app cannot be redeemed as the other's.
+The secret is what keeps ChatGPT's own client from being used without ChatGPT:
+this server presents it only after ChatGPT's own signed assertion has verified.
+There is no fallback: when ChatGPT's client has no id, ChatGPT is refused
+(`400 unauthorized_client`), and when it has one but the secret is not loaded,
+ChatGPT is refused (`503 temporarily_unavailable`), on both legs, in place, before
+any redirect and before anything reaches Cognito. ChatGPT is never signed in as Claude's client.
+
 **The allowlist is on only in relay mode**, where the deployment has both a public
 app client id (`COGDEPOT_OAUTH_PUBLIC_CLIENT_ID`) and a state key
 (`COGDEPOT_OAUTH_STATE_KEY`, or the SSM parameter the hosted server reads). Then
 every allowlisted sign-in goes through this server's own callback, and the
-public app client in the pool accepts no other callback, so Cognito never sends
-a code straight to an app:
+app clients in the pool accept no other callback, so Cognito never sends
+a code straight to an app. Relay mode depends on those two alone, so Claude signs
+in whatever state ChatGPT's client is in:
 
 1. `/oauth/authorize` checks the app's `redirect_uri` against its pinned list and
    requires a code flow with one S256 PKCE challenge (anything else is a `400`
    answered in place). It sends Cognito a query built from a fixed list: the
-   public client id, this server's callback `<resource>/oauth/callback`, the
+   app's own Cognito client id (the public client's for Claude, ChatGPT's own for
+   ChatGPT), this server's callback `<resource>/oauth/callback`, the
    app's scope and PKCE challenge, `prompt=login`, and a `state` that carries the
    app's client id, redirect and own `state`, a time and a random nonce, signed
    HMAC-SHA256 with the state key. Every other parameter the app sent is dropped
@@ -440,7 +467,8 @@ a code straight to an app:
    Cognito's sign-in page to have the user sign in even over an existing session
    (the pool uses managed login, which honours it; for Google or GitHub sign-in
    the provider decides whether it asks again). A request that names the public
-   client id itself is refused here in place, since only this server sends it,
+   client id or ChatGPT's client id itself is refused here in place, since only
+   this server sends them,
    and so is one whose RFC 8707 `resource` names another server (`400
    invalid_target`): an app asking for a token for some other server was sent
    here by that server, which would then be handed a cogDepot token. The
@@ -459,20 +487,33 @@ a code straight to an app:
    and `error_description`), the app's own `state`, and `iss` equal to the
    advertised issuer, on success and on error alike. Anything that does not check
    out is a plain-text `400` that redirects nowhere.
-3. `/oauth/token` swaps the client id for the public client and rewrites
-   `redirect_uri` to the callback Cognito issued the code to, refreshes included.
-   ChatGPT's request must carry a JWT client assertion, checked on every grant:
-   RS256 or ES256, signed by a key from ChatGPT's pinned JWKS, `iss` and `sub`
-   equal to its client id, `aud` naming this server's token endpoint exactly and
-   nothing else, `exp` no more than five minutes ahead and not past (with 30
+3. `/oauth/token` swaps the client id for the app's own Cognito client and
+   rewrites `redirect_uri` to the callback Cognito issued the code to, refreshes
+   included. ChatGPT's request must carry a JWT client assertion, checked on every
+   grant: RS256 or ES256, signed by a key from ChatGPT's pinned JWKS, `iss` and
+   `sub` equal to its client id, `aud` naming this server's token endpoint exactly
+   and nothing else, `exp` no more than five minutes ahead and not past (with 30
    seconds' leeway for clock skew), and a `jti` this container has not seen. A
    failure is `401 invalid_client` and nothing reaches Cognito. The assertion
    itself is not forwarded, and a `resource` on another server is refused here
-   too.
+   too. Only after the assertion has verified does the server authenticate to
+   Cognito as ChatGPT's confidential client, with the client id in the form and the
+   secret in an `Authorization` header it builds itself (Cognito's
+   `client_secret_basic`). Whatever the caller sent to authenticate, an
+   `Authorization` header or a `client_secret` field, is dropped. The secret is
+   never attached for Claude, for a client id that is passed through unmapped,
+   or for a caller that names ChatGPT's Cognito client id itself, whose request
+   goes through as sent and which Cognito refuses for want of the secret. That
+   request is sent with redirects not followed, so the secret cannot travel
+   anywhere the token endpoint points it, and a redirect from the token endpoint
+   is answered `502`. The refusals above (no client id, no secret) are decided
+   before the assertion is looked at, so a refused request spends no `jti`.
 
 The authorization-server metadata then advertises
-`client_id_metadata_document_supported`, `authorization_response_iss_parameter_supported`,
-`none` and `private_key_jwt` with the two signing algorithms. Because each app
+`client_id_metadata_document_supported`, `authorization_response_iss_parameter_supported`
+and `none`, and, when ChatGPT's own client is usable (its id is set and its
+secret is loaded), `private_key_jwt` with the two signing algorithms. The fields
+Claude reads do not depend on ChatGPT's client. Because each app
 receives `iss`, an app that checks it against the server it started with (as
 ChatGPT documents it does) cannot be steered by a different server into
 redeeming a cogDepot code at its own token endpoint (an authorization-server
@@ -487,9 +528,10 @@ ChatGPT's pinned JWKS: no redirect followed, a three-second timeout, at most 64
 KiB, cached for ten minutes. A sign-in started just before relay mode turns on or
 off (a deploy, or the key's first read) can fail once and needs a retry.
 
-**Outside relay mode the allowlist is off**, a public client id alone included:
-no client id is mapped, nothing is advertised, and an allowlisted app's request
-goes to Cognito untouched and is refused there, as before the allowlist existed.
+**Outside relay mode the allowlist is off**, a public client id alone included, and
+ChatGPT's client id too: no client id is mapped, nothing is advertised, and an
+allowlisted app's request goes to Cognito untouched and is refused there, as
+before the allowlist existed.
 If "Use Claude's published identity" is refused, that is why; **"Use your own
 OAuth client"**, with a client id and secret registered with cogDepot, works
 either way. "Register automatically" still has nothing to sign in with, because
@@ -580,10 +622,16 @@ callback) have their own 10 rps buckets.
 
 ### Deploying the remote server
 
-**`deploy.yml` does it, from the same `v*` tag that publishes the package.** It
-builds the bundle, updates the staging stack, asserts the deployed server answers
-with that tag, and only then does the same for production. A deploy that applies
-but does not change the running build fails the release rather than passing it.
+**`deploy.yml` does it, from two tags.** The release tag `v<version>`, which also
+publishes the package, deploys staging: the job builds the bundle, updates the
+staging stack and asserts the deployed server answers with that tag. Production has
+a tag of its own, `production/v<version>`, created at the same commit once staging
+has been checked. Its job begins by refusing unless `v<version>` exists at that
+commit and staging answers with that version, and then does the same for
+production. A deploy that applies but does not change the running build fails
+rather than passing. Only the release bot creates either tag
+(`npm run bot -- release` makes the first and `npm run bot -- production` the
+second), and the settings below have to make it the only one that can.
 
 It was manual through 0.5.0 and automated from 0.5.1, and forgetting it is how
 the hosted server silently fell behind the published package: it served 0.3.0
@@ -597,11 +645,28 @@ environment of the same name, defined in the cogDepot repository's
 variables `MCP_DEPLOY_ROLE_STAGING` and `MCP_DEPLOY_ROLE_PRODUCTION` rather than
 written into the workflow, because it carries the AWS account id and this
 repository is public. The sub is pinned to `environment:<stage>` with no
-wildcards, so those environments' protection rules are the gate. Both admit `v*`
-tags only. **`production` additionally requires a reviewer**, so a tagged release
-publishes to npm and deploys staging on its own, then waits for an approval
-before production. A release is not finished when the tag lands; it is finished
-when that approval is given.
+wildcards, so those environments' protection rules are the gate. Each environment
+has to admit the tags its job runs on and no others: `staging` the `v*` tags and
+`production` the `production/v*` tags. Production is meant to run with no reviewer.
+What stands in its place is that only the release bot can create the tag (the
+repository ruleset that guards `v*` tags has to cover `production/v*` too), that the
+production job runs only when the bot started the run, so that nobody can redeploy
+an older version by re-running its run, and that the job's first step checks the
+release against staging. Those settings come in this order: the ruleset covers
+`production/v*` first, then `production` admits the `production/v*` tags and stops
+admitting `v*`, and only then does the reviewer come off `production`. With no
+reviewer, a `production/v*` tag the ruleset does not cover would run whatever
+workflow file its pusher wrote, with the production role, and a `production` that
+still admits `v*` would let a re-run of an older release's run, whose workflow has
+no actor condition, deploy that release. Until `production` admits
+`production/v*`, it refuses a production tag's job, and
+`npm run bot -- retry <run id>` re-runs that job once it does. A release whose
+commit predates production tags is not deployed by one at all: its `deploy.yml`
+listens for `v*` only, so the tag starts no run, and that release reaches
+production through its own `v*` run while `production` still admits `v*`, or by
+hand. A release is not finished when `v<version>` lands, which publishes the
+package and deploys staging; it is finished when the run of
+`production/v<version>` is green.
 
 **A deploy that adds an API Gateway access log needs the deploy role's CloudWatch
 Logs permissions in place first.** 0.8.2 added an access-log group to the MCP HTTP
@@ -614,7 +679,8 @@ closed on any missing member, even ones it never uses, so the stage refused to
 enable logging although the account holds no Logs resource policy. Grant
 create/delete/tag/retention on the access-log group ARN plus those two, matching
 the main API stack role, before shipping a template that adds an access log.
-Staging fails first, so production is never reached on this failure.
+Production is never reached on this failure either: the production tag is only
+accepted when staging already serves that version.
 
 **The staging function attaches a policy that `iam_mcp.tf` owns.** Staging reads
 its stage key from SSM (see [Environment variables](#environment-variables)), so
@@ -625,10 +691,10 @@ staging deploy role must be allowed to attach it (its `iam:PolicyARN` condition
 admits only named policies) before the first release that carries this template.
 Otherwise the role update is denied and the staging deploy rolls back.
 Production attaches no stage-key policy; its role changes only once
-`OAuthStateKey` is enabled (below).
+`OAuthStateKey` is enabled or a ChatGPT client id is set (below).
 
 **The public client id comes from SSM when the deploy role can read it.** The id
-of the public app client allowlisted apps are mapped to lives in the SSM
+of the public app client Claude is mapped to lives in the SSM
 parameter `/cogdepot/<stage>/cognito_agent_public_client_id`, created by the
 cogDepot repository's Terraform. Each deploy job reads it and passes it as the
 stack parameter `OAuthPublicClientId`, which the template hands the function as
@@ -639,6 +705,44 @@ allowed to make, with a warning in the job log that names the parameter but not
 the error, which would carry the account id: the deploy role in `iam_mcp.tf`
 needs `ssm:GetParameter` on that one parameter before the read can succeed. Until
 then, set it with `OAuthPublicClientId=<id>` in the manual deploy below.
+
+**ChatGPT's client id comes from SSM the same way, and its secret does not.** The id
+of ChatGPT's own confidential app client lives in
+`/cogdepot/<stage>/cognito_agent_chatgpt_client_id`, created by the cogDepot
+repository's Terraform with the client. Each deploy job reads it, with exactly the
+tolerance the public client id has (a missing parameter, or a read the role may not
+make, keeps the stack's value and prints no error), and passes it as the stack
+parameter `OAuthChatGptClientId`, which the template hands the function as
+`COGDEPOT_OAUTH_CHATGPT_CLIENT_ID`. The workflow never reads the secret. A non-empty
+`OAuthChatGptClientId` also names the SecureString
+`/cogdepot/<stage>/cognito_agent_chatgpt_client_secret` in
+`COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM`, and attaches the customer-managed
+policy `cogdepot-mcp-<stage>-chatgpt-client-secret-read` to the function's role,
+which the function uses to read the secret itself. Like the state key's policy,
+that one must exist, the function's permissions boundary must allow what it
+grants, and the deploy role must be allowed to attach it before the id is set.
+Empty, the template attaches nothing and names nothing, so a deploy before the
+Terraform apply neither fails nor rolls back. Set it by hand with
+`OAuthChatGptClientId=<id>` in the manual deploy below.
+
+**Release order for ChatGPT's own client, on each stage.** The client was added
+across the cogDepot repository and this one, and the order matters:
+
+1. cogDepot's Terraform apply on the stage: it creates the client, both SSM
+   parameters, the secret's read policy, the permissions-boundary allowance, and
+   the deploy role's permission to attach that policy and to read the id.
+2. The cogDepot API deploy, so the API accepts tokens issued to the new client.
+3. This server's release on that stage: the release tag `v<version>` for staging,
+   and `production/v<version>` for production. Steps 1 and 2 on production must be
+   done before the production tag is created.
+
+Out of order: this server's release before the apply leaves the id unset, so
+ChatGPT cannot sign in or refresh (`400 unauthorized_client`) until a deploy after
+the apply passes the id in; Claude is not affected. This server's release before
+the API deploy lets ChatGPT sign in, but the API refuses every keyed call. After
+the release, a ChatGPT connection made before it holds a refresh token of the old
+shared client, which Cognito refuses under the new one, so that user signs in once
+more.
 
 **The relay's state key is a switch, `OAuthStateKey`, off by default.** Set to
 `enabled`, the template attaches the customer-managed policy
@@ -656,8 +760,14 @@ That is safe because the switch only attaches the read policy and names the
 parameter: relay mode stays off unless the function also has a public client id
 and reads a real key. The manual deploy below sets it the same way.
 
-**To deploy by hand** - a first-time stack, or a release whose deploy job failed
-- the same three steps run locally. Check what is live first:
+**To deploy by hand** - a first-time stack, or a release whose deploy job failed and
+could not be re-run (`npm run bot -- retry <run id>` re-runs the failed jobs of a
+failed deploy as the bot, for 30 days after the run started, and a production
+re-run fails again once staging serves a later release), or a production deploy that
+succeeded and has to be repeated, to pick up a changed SSM parameter for example
+(`retry` re-runs only a failed run, `production` refuses a tag that exists, and a run
+that a person starts from the production tag is skipped) - the same three steps run
+locally. Check what is live first:
 
 ```bash
 curl -s -X POST https://mcp.cogdepot.com -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0"}}}'
@@ -689,7 +799,7 @@ aws cloudformation describe-stacks --stack-name cogdepot-mcp-production --query 
 ```
 
 ```bash
-aws cloudformation deploy --template-file infra/sam/.packaged-production.yaml --stack-name cogdepot-mcp-production --capabilities CAPABILITY_IAM --parameter-overrides Stage=production DomainName=mcp.cogdepot.com ApiBaseUrl=https://api.cogdepot.com CertificateArn=<from the table above> OAuthIssuer=<from the table above> OAuthClientId=<from the table above> OAuthResource=https://mcp.cogdepot.com "OAuthScopes=<from the table above>" OAuthPublicClientId=<from the table above, or the SSM parameter> OAuthStateKey=enabled
+aws cloudformation deploy --template-file infra/sam/.packaged-production.yaml --stack-name cogdepot-mcp-production --capabilities CAPABILITY_IAM --parameter-overrides Stage=production DomainName=mcp.cogdepot.com ApiBaseUrl=https://api.cogdepot.com CertificateArn=<from the table above> OAuthIssuer=<from the table above> OAuthClientId=<from the table above> OAuthResource=https://mcp.cogdepot.com "OAuthScopes=<from the table above>" OAuthPublicClientId=<from the table above, or the SSM parameter> OAuthChatGptClientId=<from the table above, or the SSM parameter> OAuthStateKey=enabled
 ```
 
 Staging is the same three commands with `staging` for `production`,
@@ -698,6 +808,10 @@ for the API. Deploy staging first: the two stacks share a template, so a templat
 error surfaces there rather than on the name agents are connected to.
 
 ## Development
+
+Working on this repository needs a newer Node than running the package does:
+vitest, which runs the tests, declares `^22.12.0 || ^24.0.0 || >=26.0.0`, while
+the published package's `engines` field asks for Node 20 or later.
 
 ```bash
 npm install
@@ -845,12 +959,36 @@ Nothing in this repository writes to SSM. Creating a parameter is a deliberate
 act performed once, by a person, with the key in front of them; the runner only
 reads.
 
+The release tool's key is the one that is not in the parameter store. The private key
+of the release GitHub App sits encrypted on the operator's own machine, in
+`.cogdepot/release-app-key.dpapi` under the home folder, protected with Windows
+DPAPI so that only that Windows user can decrypt it, and `scripts/bot-token.mjs` is
+the only code that reads that file. It decrypts the file in memory, signs a request that is
+valid for a few minutes, and trades that for an installation token limited to this
+one repository and the permissions the caller names. The key and the token are never
+written, logged or passed as an argument, and the reader refuses to run off Windows.
+GitHub keeps an installation token valid for an hour whether or not anyone still needs
+it, so the tool ends it: a token whose permissions are not what was asked for is
+revoked (`DELETE /installation/token`, with that token) before the refusal is
+reported, and every command revokes its token when it finishes, however it ended. A
+revoke that fails is reported on its own line, with when the token expires and never
+the token, and changes neither what the command said nor its exit code. A token that
+GitHub made but never handed over cannot be revoked, and a command stopped from the
+keyboard leaves its token to expire. The encrypted file is not the only place the App's
+private key is kept: the `release` workflow signs in from the repository secret
+`RELEASE_APP_PRIVATE_KEY`, so a rotation or a revocation of the App key has to account for both.
+
 ## Branches
 
 | Branch | Purpose |
 |--------|---------|
-| `develop` | Integration branch. All work lands here, direct pushes allowed |
-| `main` | Release. Reached only by the `release` workflow; tags on `main` publish |
+| `develop` | Integration branch. All work lands here. It is pushed only by the release bot, with `npm run bot -- push <sha>` |
+| `main` | Release. Reached only through a promotion pull request merged by the release bot, with `npm run bot -- release`; the `v<version>` tags on it publish |
+
+Who writes the two branches is the rule of this repository, kept by using the
+commands in [Promoting and tagging](#promoting-and-tagging); no branch setting
+enforces it. No command there uses a personal login. (`main` does also require a
+pull request and passing checks, with no bypass actors.)
 
 ## Commit identity
 
@@ -903,7 +1041,9 @@ npm run version:check
 
 That check is the load-bearing half. It runs inside `verify` and
 `verify:local`, and `prepublishOnly` runs `verify`, so a drifted tree cannot
-reach npm. `src/version.test.ts` asserts the same invariant from the test
+reach npm by a `npm publish` of the directory. `publish.yml` publishes a tarball,
+for which npm runs no lifecycle script, so its `checks` job runs the same checks
+itself, and nothing is published until that job has passed (see [Promoting and tagging](#promoting-and-tagging)). `src/version.test.ts` asserts the same invariant from the test
 suite, reading the carrier list out of `scripts/version.mjs` so the guard and
 the tool that fixes it cannot disagree about what a carrier is.
 
@@ -956,17 +1096,193 @@ none of it.
 
 ### Promoting and tagging
 
-`main` requires a pull request and passing checks, with no bypass actors. It is
-reached only through the `release` workflow, which authenticates as the
-`cogdepot-bot` GitHub App so the public release trail is not a personal account.
-That also matters mechanically: a tag pushed with the built-in `GITHUB_TOKEN`
-would not trigger the publish workflow, while an App installation token does.
+A release is five steps, run from the operator's machine as the `cogdepot-bot`
+GitHub App and never under a personal login, so the public release trail is not a
+personal account. That also matters mechanically: the production job of `deploy.yml`
+runs only when the bot started its run, and a push, a merge or a tag made with a
+workflow's built-in `GITHUB_TOKEN` would not start the workflows it should, while an
+App installation token does. So the pull request checks, `publish.yml` and
+`deploy.yml` run from the bot's own push, merge and tags. `main` requires a pull
+request and passing checks, with no bypass actors.
 
-```bash
-gh workflow run release.yml --repo cogdepot/mcp-server -f version=1.0.0
-```
+**What it needs first.** The encrypted key file described under [Keys, and where
+they live](#keys-and-where-they-live), on the Windows machine the commands run
+from, and an App that holds the permissions the commands ask for: contents, pull
+requests, workflows and actions write, between them. Each command mints a
+short-lived token for this one repository with only what it needs, and revokes it when it is
+done. Step 5 also
+needs the repository settings under [Deploying the remote
+server](#deploying-the-remote-server), in the order given there: the tag ruleset has
+to cover `production/v*`, then `production` has to admit the `production/v*` tags and
+stop admitting `v*`, and only then can the reviewer come off `production`. Until
+`production` admits the `production/v*` tags, it refuses the job step 5 starts, and
+while `production` keeps a reviewer, that job waits for the reviewer's approval.
 
-Omit `version` to promote without tagging.
+1. **Write the entry, bump, commit.** Turn the heading of the section at the top of
+   CHANGELOG.md, which collects the changes since the last release, into the level 2
+   heading `## <version> - <date>` (the commands look for a level 2 heading whose
+   first word is the version), so that every heading under it, a "Release order"
+   heading included, stays in the version's section. Run
+   `npm run bump -- patch` (see [Bumping the version](#bumping-the-version)) and
+   `npm run verify:local`, and commit on `develop` with the identity under
+   [Commit identity](#commit-identity). Before step 3, [tell the cogDepot
+   repository](#tell-the-cogdepot-repository-before-you-publish).
+2. **`npm run bot -- push <sha>`**, where `<sha>` is the 40-character sha of your
+   local `develop` (`git rev-parse develop`). It pushes exactly that commit to
+   `develop` on GitHub and never forces. It refuses unless the sha is the local
+   `develop`, it contains the remote `develop` (which it fetches first), `origin` is
+   this repository over https at both its fetch and its push address, and no http
+   `extraHeader` is configured. The commit has to be in your local clone, and keeps
+   the authorship it was made with. It prints `pushed <sha>`, or says there is
+   nothing to push when `develop` on GitHub is already that sha. It runs git by a full
+   path that it finds once, on PATH, and only in folders that are full paths outside this
+   repository and are not the folder the command was started from: a `git.exe` in the
+   repository, or in a relative or an empty PATH entry, or in any `node_modules/.bin`
+   (`npm run` puts the one of every parent folder on PATH), is never run, because the token is in the environment of what runs. On Windows only
+   `git.exe` counts. Git is given the same cleaned PATH to find its own helpers with.
+   It stops, saying so, when there is no such git. (The only other program the tool
+   starts is Windows PowerShell, by its full path under SystemRoot, to decrypt the key.)
+3. **`npm run bot -- release <version> <sha>`**, with the same sha. It refuses unless
+   the version is MAJOR.MINOR.PATCH, is the one in `package.json` at that sha, has no
+   tag, and has no higher version tagged (an older commit is never tagged over a
+   newer one); unless the sha is the current `develop` on GitHub, when it is not
+   merged yet (a sha already merged carries on from the merge); and unless
+   CHANGELOG.md at that sha has a level 2 heading for the version. It then opens
+   the promotion pull request from `develop` to `main` (or reuses the open one),
+   waits up to ten minutes for the `verify`, `verify-authorship` and
+   `verify-publishable` runs of that pull request to succeed for that sha, merges
+   with a merge commit that names the sha (GitHub refuses if `develop` moved), and
+   tags `v<version>` on the merge commit, only if its tree is the sha's tree. **It
+   prints the merge commit's sha in full, and that sha, not `develop`'s, is what the
+   next step takes.** The tag starts `publish.yml` and the staging job of
+   `deploy.yml`.
+4. **Check staging.** Wait for the `deploy.yml` run of `v<version>` to be green and
+   for `publish.yml` to have put the version on npm and in the registry (see
+   [Deploying the remote server](#deploying-the-remote-server)).
+5. **`npm run bot -- production <version> <merge sha>`**, with the sha step 3
+   printed. It refuses unless `v<version>` exists at that sha, the newest
+   `deploy.yml` run of that tag has succeeded (a run started by hand from the tag
+   counts, and the newest decides), CHANGELOG.md at that sha has the heading, and
+   `production/v<version>` does not exist; it never moves or deletes a tag. It then
+   creates `production/v<version>` at that commit, waits up to two minutes for the
+   deploy run that tag starts, and prints its id and address. It does not wait for
+   the deploy to finish: the release is finished when that run is green.
+   `deploy.yml` checks the release against staging again before it holds a
+   credential.
+
+**A release can be held until something else is live.** If the version's own
+section of CHANGELOG.md has a heading whose title starts with "Release order" (at
+any level below the version's, in any case), the release depends on something that
+has to be live first, and `release` and `production` refuse it until
+`--release-order-done` is given, before or after the two arguments. It is given
+once per stage: to `release` when that something is live on staging, and to
+`production` when it is live on production, since a yes for staging does not cover
+production. The option with no such heading is refused too, so that it never means
+nothing. Version 0.12.0
+carries one: the change that signs ChatGPT in as its own client must not be
+released, on either stage, before cogDepot's Terraform apply and cogDepot's API
+deploy are live on that stage (see the paragraph "Release order for ChatGPT's own
+client, on each stage" under [Deploying the remote
+server](#deploying-the-remote-server)). When the version is bumped, the "Release
+order" heading has to stay in that version's section, or nothing stops the release.
+In Windows PowerShell 5.1 with npm 10.9.2, `npm run bot -- release <version> <sha>
+--release-order-done` loses the option: PowerShell's npm wrapper swallows the `--`
+and npm then takes the option as its own setting, so the command refuses as if it
+had not been given, which fails safe. Type `npm.cmd run bot -- ...` instead, which
+keeps it. The positional arguments arrive either way. (The same goes for
+`--wait-minutes` of `verify:published`, below.)
+
+**When something fails.** Every command exits `0` when it did what it was asked,
+`1` when it refused or failed (it says why; each reads and checks everything before
+its first write, and `release` goes on to open its pull request before it waits for
+the checks), and `2` when it could not check or does not know the outcome: a wait
+ran out, there were more tags than it reads, the fetch or the push of `push` timed
+out, the call that merges, tags or re-runs got no answer, a server error or an
+answer it could not read, or `production` made its tag and did not see its run. Any
+other failure, a read from GitHub that failed included, is a `1`. Read the message.
+The same command can be run again, and carries on from what exists: `release`
+reuses an open pull request, does not merge a merged one twice and makes a missing
+tag, and `production` says an existing tag already exists, and where. The exception
+is a `production` message that says the tag IS made: look at the Actions page for
+its run instead of running it again. For a run that failed, see `retry`, below.
+
+The `release` workflow, `release.yml`, is the previous path: it merges and tags
+without this tool's checks of the version, the sha and CHANGELOG.md, the "Release
+order" hold included. It is kept until this tool has made its first release, and
+will be removed.
+
+**`publish.yml` is six jobs, and only two of them can ask for an OIDC token.** A job
+that holds `id-token: write` can mint a token for any step in it, and npm trusted
+publishing and the MCP Registry both trust that token. So everything that runs code
+from a dependency runs in a job that has none, and what the two that have it are given
+is held to the commit, not to the job that made it:
+
+| Job | Token | What it does |
+|---|---|---|
+| `checks` | none | `npm ci` with install scripts, the checks `prepublishOnly` would have run (`version:check`, typecheck, coverage, build, smoke), `drift`, `route-ready:prod`; then the time the gates passed, and the sha256 of the tarball it would pack. It publishes nothing and nothing it makes is published |
+| `package` | none | A fresh checkout, `npm ci --ignore-scripts` (only the dev-only esbuild and fsevents have install scripts, and the compiler uses neither), no npm cache, `npm run build`, `npm pack`. No tests. Its tarball and the tarball's sha256 are what is published |
+| `source` | none | Checks out the tag and runs no npm and nothing of the package: checks `package.json` and `server.json` against the tag, and digests the committed files; `server.json` goes on as an artifact |
+| `publish-npm` | `id-token` | Needs all three. Refuses a ref that is not a `v*` tag; checks the tarball's name and sha256, that it is byte for byte the one `checks` tested, that it is one small gzip member holding a tar archive whose every header equals the one npm writes for that file and whose names are only files this package ships, with exactly one `package/package.json`, and that this one is the committed one byte for byte; installs the pinned npm; publishes with `--access public --provenance --ignore-scripts`, unless npm already serves the version; and refuses to publish on gates older than an hour. It checks nothing out and runs nothing from the repository or the package |
+| `readback` | none | `verify:published`, below: it installs and runs what npm now serves, which is dependency code |
+| `publish-registry` | `id-token` | Checks `server.json` against the digest the `source` job made and against the tag, installs the pinned `mcp-publisher` after checking its sha256, logs in and publishes, with the same retries as before |
+
+Why the tarball is held to what npm writes, not just to a manifest: a manifest can carry
+settings npm acts on while it publishes (a `publishConfig` with a proxy, for the very
+exchange that carries the OIDC token, or scripts and dependencies), and what npm reads is not
+what a plain reader sees. It unpacks with the top folder stripped and without checking the
+folder's name (a `package.json` in another folder replaces the manifest), rewrites some names
+(`package/C:package.json` becomes `package.json`), reads on past a header it rejects with only
+a warning (so an entry's body can hold a manifest it then reads), and acts on files other than
+the manifest (`binding.gyp` adds an install script, `npm-shrinkwrap.json` picks dependency
+versions). So the job does not try to read the archive the way npm does and refuse the
+differences one by one. It rebuilds each entry's 512-byte header from the name and size (mode
+644, the time npm gives every file, no owner, no link, plain ustar) and requires the header
+read to equal it, byte for byte; it takes only names this package ships (the files in
+`package.json`'s `files` and what npm always adds, and `dist/` with plain names and the
+extensions `tsc` writes); it requires zero padding and exactly the two empty blocks npm writes
+at the end; and it requires the gzip file to be one member that fills the file (a 10-byte
+header with no optional field, a deflate stream, the CRC and length, then the end), under 4 MiB
+(the real one is about a quarter of a megabyte) and inflating to under 32 MiB (the real one is
+about 0.9 MB). Then the one `package/package.json` is compared with the committed one:
+`npm pack` copies it byte for byte, line endings included, so the comparison is of bytes.
+`src/publish-workflow.test.ts` derives the list of names from `package.json`, `tsconfig.json`
+and a real `npm pack`, and runs the real `npm pack` against the check, so a change to any of
+them, or a npm that writes headers differently, fails there and not at a release.
+
+**What this does not cover.** Everything in the tarball except `package.json` is whatever
+`package` built. It runs no install script, but it runs the TypeScript compiler and
+whatever the compiler loads, and a hostile one could write a `dist/` that does not match the
+source. That would be published under the real tag with valid provenance, because
+provenance says which run made the file, not that it matches the source. The check that the
+tarball equals the one `checks` tested catches an install script that changed the tested
+build, not a compiler that changes both the same way. Closing it means rebuilding
+somewhere the compiler is not trusted. Nor does it make `checks` harmless to the rest of
+the repository: that job runs install scripts with read access to it and no secret.
+
+**The gates have an age.** `drift` and `route-ready:prod` read production, and a re-run of
+failed jobs does not repeat a job that passed, so a `publish-npm` re-run made later would
+publish on results from then. `checks` records when the gates passed, and `publish-npm`
+refuses to publish when that was more than an hour ago (`MAX_GATE_AGE_SECONDS`; a normal run
+reaches the step within minutes), or when the time is missing, not a plain number, or in the
+future. It asks this after its skip for a version npm already serves, so a re-run that only has
+to reach the registry job still works. The way on, after a refusal, is to start the
+workflow by hand from the tag (Actions, then Run workflow, on the tag), which runs every job
+again.
+
+The npm that publishes is pinned to an exact version, 11.21.3, which is at least the 11.5.1
+trusted publishing needs and whose `engines` accept Node 22; it is not the newest npm,
+whose `engines` ask for a newer Node than "22" promises. To move it, check `npm view
+npm@<version> engines` and change the one value in the step "Ensure npm can do trusted
+publishing". `mcp-publisher` is pinned by release (`v1.8.1`) and by the sha256 GitHub
+reports for the `linux_amd64` asset of it; the two change together. Every action is
+pinned to a full commit, and every job that checks out takes the commit the run started
+on. `--provenance` is given explicitly because npm turns it on by itself only for a
+package that is already public, so the first publish of a new package would otherwise
+carry none and say nothing; with the flag npm attaches one or fails. The attestation names
+the tarball's own sha512 and the repository, commit and workflow run from the OIDC
+token, whichever job made the file. npm's trusted publisher names the repository, the
+workflow filename and, if set, an environment; it names no job, and `publish.yml` has no
+`environment`.
 
 `publish.yml` will not publish against a production API that does not
 understand what the package sends. It runs `route-ready:prod` after the drift
@@ -975,39 +1291,111 @@ and a could-not-check one. Neither is a basis for an irreversible publish: npm
 allows no free unpublish, so a release made on an unproven assumption is a
 deprecation notice forever, which is what 0.1.0 through 0.1.2 already are.
 
-After `npm publish`, and before the registry publish, `publish.yml` runs
-`verify:published`. That installs the tarball npm now serves and asks it what it
-advertises, because a publish can succeed and still ship the wrong thing - a
-stale `dist/`, a `files` list that omits a module, a build carrying the previous
-commit's output. It cannot prevent a bad release, only make one loud instead of
-silent; npm allows no free unpublish, so the remedy is always a follow-up
-version. Run it by hand with `npm run verify:published [version]`.
+After `npm publish`, and before the registry publish, the `readback` job of `publish.yml` runs
+`verify:published -- <version> --wait-minutes=15`. That installs the tarball npm
+now serves and asks it what it advertises, because a publish can succeed and still
+ship the wrong thing - a stale `dist/`, a `files` list that omits a module, a build
+carrying the previous commit's output. It cannot prevent a bad release, only make
+one loud instead of silent; npm allows no free unpublish, so the remedy is always
+a follow-up version. Run it by hand with `npm run verify:published -- [version]`.
 
-**To re-run a publish for a tag that is already cut**, dispatch `publish.yml`
-from the tag:
+It asks npm for exactly `@cogdepot/mcp-server@<version>` and nothing else, three
+tries 20 seconds apart, each from a fresh empty temporary folder that is removed
+afterwards. The folder matters: run from a checkout of the release, `npx` takes the
+exact spec for the package in the current folder, finds it "installed" and finds
+no command, so every try would fail whatever npm served.
 
-```bash
-gh workflow run publish.yml --repo cogdepot/mcp-server --ref v0.8.1
-```
+`npm run verify:published -- [version] [--wait-minutes=<n>]` takes the version and
+the option in either order. Keep the `--`: without it npm takes `--wait-minutes` as
+its own setting, and the script runs with no wait and never sees the option.
+`--wait-minutes` is a whole number from 0 to 60 and defaults to 0, which starts the
+three tries straight away. With a number above 0 it first
+polls the npm registry every 20 seconds, for at most that long, until the version's
+tarball answers 200 and `dist-tags.latest` is the version or a newer one (so a late
+re-run of an older release does not wait for nothing), and only then starts the
+tries. Each request has its own timeout and a network error counts as "not yet", so
+the wait ends within one request timeout of its bound. Anything else on the command
+line is refused: an unknown option, a value outside 0 to 60, the option twice, a
+second version, or a version that is not `x.y.z` (a suffix such as `-rc.1` is allowed).
 
-Run it from the tag, never a branch: every step derives the version by stripping
-`refs/tags/v` off `GITHUB_REF`, and a branch ref is refused up front rather than
-carrying `refs/heads/main` into the version checks. `npm publish` is skipped when
-npm already serves that version, so the steps after it - `verify:published` and
-the registry publish - are reachable on a re-run. The skip is safe because
+Exit `0` means the version answered and passed every check. Exit `1` means the
+package is wrong or the invocation is: it answered and a check failed, the registry
+was seen serving it and it then never answered in three tries (it exits before
+answering, writes something that is not JSON, or times out - npm serves it and it
+does not start), or the command line was refused. Exit `2` means npm was never
+seen serving it, so nothing was proven either way: the wait ran out and says what
+was still missing, or, with no wait, the three tries never got an answer, which
+cannot tell a release npm does not serve yet from a package that does not start.
+
+`publish.yml` asks for a 15 minute wait, three times the longest delay measured
+after a publish, because `npm publish` returns before npm serves the version. It
+then splits the exit code the way `verify.yml` splits `drift`'s. `0` carries on to
+the registry job. `1`, and any code other than `0` and `2`, fails the job, and the
+registry job does not run: the package is wrong, or npm serves it and it does not start.
+`2` prints a `::warning::` that the published package could not be checked and lets
+the registry job run, because it says nothing about the package, and failing there would leave
+the registry entry of a release npm may well serve waiting on a manual re-run. A
+warning is a prompt to run `npm run verify:published -- <version>` by hand once npm
+serves it.
+
+**To re-run a failed publish or deploy for a tag that is already cut**, run
+`npm run bot -- retry <run id>`, with the id from the run's address on the Actions
+page (`.../actions/runs/<run id>`). It re-runs the failed jobs of that run as the
+bot, so no personal login is involved, and it makes that one call and does not wait
+for the result. A re-run is no longer how a release gets past npm's propagation
+delay, which the read-back now waits out itself; it is the way back from a failure
+after `npm publish`, such as a registry job that did not succeed, or from a failed
+deploy.
+
+What a re-run of `publish.yml` repeats is the failed jobs and the jobs that wait for them,
+with the outputs and artifacts the jobs that passed already made: a failed `publish-registry`
+runs only itself, and does not build, test or publish anything again; a failed `readback`
+runs itself and the registry job; a failed `publish-npm` runs itself and the two after it,
+and refuses, on purpose, if the `checks` job's gates passed more than an hour before (see
+above), in which case the way on is a run started by hand from the tag; a failed `checks`,
+`package` or `source` runs itself and everything after it. The artifacts are kept for 30
+days, as long as a run can be re-run. `retry` prints this too, for a publish run. A run
+started by hand from the tag runs all six jobs and makes the artifacts again; unlike
+`retry`, it has no check for a higher version already tagged, so starting one for an older
+tag that npm does not serve yet would publish the older version as npm's latest.
+
+`retry` refuses unless the run is of this repository's own code, from
+`publish.yml` or `deploy.yml`, started by a push or by hand, on `v<x.y.z>` (or on
+`production/v<x.y.z>` for `deploy.yml`), with that tag at the commit the run used;
+unless it finished and failed, timed out or was cancelled; and unless it first
+started at most 30 days ago, which is as long as GitHub allows a re-run, so that
+after that the remedy is a new patch version. It also refuses when a higher version
+of the same kind is tagged (`v*` for a release run, `production/v*` for a production
+run), because a retried publish would make an older version npm's latest again, and
+a retried deploy would put an older version on a stage. A failed deploy of a
+`production/v<x.y.z>` tag can only be re-run this way, since its production job runs
+only when the bot started the run.
+
+On a re-run of a publish, `npm publish` is skipped when npm already serves that
+version, so the jobs after it - `readback` and the registry publish - are
+reachable. The skip is safe because
 `verify:published` still inspects the tarball npm actually serves; nothing takes
-"already published" on trust.
+"already published" on trust. The one gap is its exit `2`: if npm is not seen
+serving the version within the wait, the registry publish runs on a warning with
+nothing inspected.
 
-This exists because 0.8.0 needed it and did not have it. `verify:published` lost
-a propagation race three seconds after a correct publish, the registry steps
+A hand-started run of `publish.yml` exists because 0.8.0 needed a way back and did
+not have one, and a re-run is the exception rather than a step of a normal release.
+Three seconds after a correct publish, `verify:published` failed: run from the
+checkout, its exact spec could not resolve (see above), and its old `@latest`
+fallback answered with 0.7.0, which npm had not yet moved off. The registry steps
 skipped, and every re-run then failed earlier still - on `npm publish`, for a
 version npm already had. The npm release was fine; the registry entry was
 stranded, and no amount of re-running could reach it.
 
-**0.8.1 is the earliest tag this works on.** `workflow_dispatch` runs the
-workflow file at the ref you name, so a tag cut before the hatch existed does
-not have it - dispatching `--ref v0.8.0` does nothing, which is exactly why
+**0.8.1 is the earliest tag a hand-started run works on.** `workflow_dispatch`
+runs the workflow file at the ref you name, so a tag cut before the hatch existed
+does not have it - dispatching `--ref v0.8.0` does nothing, which is exactly why
 0.8.0's registry entry had to wait for the next release rather than a re-run.
+`retry` re-runs a run that already exists, with the workflow file that run used, so
+it is no way back for those tags either: a publish run from before 0.8.1 has no skip
+for a version npm already serves and fails on `npm publish` again, and `retry`
+refuses a run once a higher version is tagged or 30 days after it started.
 
 The gate exists because the package points at production by default while the
 live write check refuses production, so nothing else looks there. When

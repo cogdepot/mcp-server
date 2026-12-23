@@ -16,18 +16,27 @@ import {
   NonceCache,
   STATE_LIFETIME_SECONDS,
   assertionIssuer,
+  basicClientCredential,
   cappedJwksFetch,
+  cognitoClientFor,
   createClientAssertionVerifier,
+  normalizeChatGptClientSecret,
   normalizeStateKey,
+  oauthChatGptClientSecret,
   oauthStateKey,
   pinnedJwks,
+  resetOAuthChatGptClientSecretForTesting,
   resetOAuthStateKeyForTesting,
+  setOAuthChatGptClientSecret,
   setOAuthStateKey,
   signRelayState,
   verifyRelayState,
   type AssertingClient,
 } from "./oauth-relay.js";
+import { chatGptSecretLoader, readChatGptSecretParameter } from "./oauth-chatgpt-secret-ssm.js";
+import { PARAMETER_RETRY_MS } from "./oauth-parameter-loader.js";
 import { STATE_KEY_RETRY_MS, readStateKeyParameter, stateKeyLoader } from "./oauth-state-key-ssm.js";
+import { ALLOWLISTED_CLIENTS } from "./oauth.js";
 import { REMOTE_USER_AGENT } from "./strings.js";
 
 /**
@@ -50,6 +59,7 @@ const TOKEN_ENDPOINT = "https://mcp.cogdepot.com/oauth/token";
 
 afterEach(() => {
   resetOAuthStateKeyForTesting();
+  resetOAuthChatGptClientSecretForTesting();
   vi.restoreAllMocks();
 });
 
@@ -439,5 +449,197 @@ describe("loading the state key from SSM", () => {
     const send = vi.fn(async () => ({ Parameter: { Value: KEY } }));
     expect(await readStateKeyParameter("/p", { send })).toBe(KEY);
     expect(send.mock.calls[0]?.[0].input).toEqual({ Name: "/p", WithDecryption: true });
+  });
+});
+
+describe("ChatGPT's client secret", () => {
+  // A fixture, not entropy: nothing here looks like a real credential.
+  const SECRET = "chatgpt-client-secret-fixture";
+
+  it.each([
+    ["unset", undefined],
+    ["empty", ""],
+    ["blank", "  \n"],
+    ["the placeholder", "PLACEHOLDER_SET_MANUALLY"],
+    ["the placeholder with a trailing newline", "PLACEHOLDER_SET_MANUALLY\n"],
+  ])("is no secret when %s, which leaves ChatGPT's client unusable", (_, raw) => {
+    expect(normalizeChatGptClientSecret(raw)).toBeUndefined();
+    setOAuthChatGptClientSecret(SECRET);
+    setOAuthChatGptClientSecret(raw);
+    expect(oauthChatGptClientSecret()).toBeUndefined();
+  });
+
+  it("is kept, trimmed, with no minimum length of its own", () => {
+    setOAuthChatGptClientSecret(`  ${SECRET}\n`);
+    expect(oauthChatGptClientSecret()).toBe(SECRET);
+    setOAuthChatGptClientSecret("x");
+    expect(oauthChatGptClientSecret()).toBe("x");
+  });
+
+  it("is forgotten by the test reset, and is a different thing from the state key", () => {
+    setOAuthChatGptClientSecret(SECRET);
+    expect(oauthStateKey()).toBeUndefined();
+    setOAuthStateKey(KEY);
+    resetOAuthChatGptClientSecretForTesting();
+    expect(oauthChatGptClientSecret()).toBeUndefined();
+    expect(oauthStateKey()).toBe(KEY);
+  });
+});
+
+describe("the Cognito client an allowlisted app signs in as", () => {
+  const [claude, chatgpt] = ALLOWLISTED_CLIENTS;
+  if (!claude || !chatgpt) throw new Error("the allowlist is expected to hold Claude and ChatGPT");
+  const SECRET = "chatgpt-client-secret-fixture";
+  const ids = { publicClientId: "the-public-app-client", chatgptClientId: "the-chatgpt-app-client" };
+
+  it("maps Claude to the public client, with no secret, whatever ChatGPT's client is", () => {
+    for (const chatgptClientId of [ids.chatgptClientId, undefined]) {
+      for (const secret of [SECRET, undefined]) {
+        expect(cognitoClientFor(claude, { ...ids, chatgptClientId }, secret)).toStrictEqual({
+          status: "ready",
+          clientId: ids.publicClientId,
+        });
+      }
+    }
+  });
+
+  it("maps ChatGPT to its own client and secret", () => {
+    expect(cognitoClientFor(chatgpt, ids, SECRET)).toStrictEqual({
+      status: "ready",
+      clientId: ids.chatgptClientId,
+      secret: SECRET,
+    });
+  });
+
+  it("refuses ChatGPT as not configured when its client has no id, never mapping it to the public client", () => {
+    for (const secret of [SECRET, undefined]) {
+      expect(cognitoClientFor(chatgpt, { ...ids, chatgptClientId: undefined }, secret)).toStrictEqual({
+        status: "not_configured",
+      });
+    }
+  });
+
+  it("refuses ChatGPT as unavailable when its id is set and its secret is not loaded", () => {
+    expect(cognitoClientFor(chatgpt, ids, undefined)).toStrictEqual({ status: "secret_unavailable" });
+  });
+
+  it("builds client_secret_basic as base64 of id:secret, from the pair it is given", () => {
+    const header = basicClientCredential("an-id", "a-secret");
+    expect(header).toBe(`Basic ${Buffer.from("an-id:a-secret").toString("base64")}`);
+    expect(Buffer.from(header.slice("Basic ".length), "base64").toString()).toBe("an-id:a-secret");
+  });
+});
+
+describe("loading ChatGPT's client secret from SSM", () => {
+  const SECRET = "chatgpt-client-secret-fixture";
+  const NAME = "/cogdepot/production/cognito_agent_chatgpt_client_secret";
+
+  function captureStderr(): string[] {
+    const writes: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      writes.push(String(chunk));
+      return true;
+    });
+    return writes;
+  }
+
+  it("does nothing when no parameter is named", async () => {
+    const read = vi.fn();
+    await chatGptSecretLoader(undefined, read)();
+    await chatGptSecretLoader("  ", read)();
+    expect(read).not.toHaveBeenCalled();
+    expect(oauthChatGptClientSecret()).toBeUndefined();
+  });
+
+  it("reads once, keeps the secret for the container's life, and logs nothing", async () => {
+    const writes = captureStderr();
+    const read = vi.fn(async () => SECRET);
+    const load = chatGptSecretLoader(NAME, read);
+
+    await load();
+    await load();
+
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith(NAME);
+    expect(oauthChatGptClientSecret()).toBe(SECRET);
+    expect(writes).toEqual([]);
+  });
+
+  it("treats the placeholder as no secret, without retrying, and says so without the value", async () => {
+    const writes = captureStderr();
+    const read = vi.fn(async () => "PLACEHOLDER_SET_MANUALLY");
+    const load = chatGptSecretLoader("/p", read);
+
+    await load();
+    await load();
+
+    expect(oauthChatGptClientSecret()).toBeUndefined();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toContain("parameter /p holds no usable secret");
+    expect(writes[0]).not.toContain("PLACEHOLDER_SET_MANUALLY");
+  });
+
+  it("never throws on a failed read, logs the name and the error's name only, and retries after a pause", async () => {
+    let clock = 0;
+    const writes = captureStderr();
+    const read = vi
+      .fn<(name: string) => Promise<string | undefined>>()
+      .mockRejectedValueOnce(
+        Object.assign(new Error(`not authorized to read ${SECRET} on arn:aws:ssm:secret`), {
+          name: "AccessDeniedException",
+        }),
+      )
+      .mockResolvedValueOnce(SECRET);
+    const load = chatGptSecretLoader(NAME, read, () => clock);
+
+    await expect(load()).resolves.toBeUndefined();
+    expect(oauthChatGptClientSecret()).toBeUndefined();
+    await load();
+    expect(read).toHaveBeenCalledTimes(1);
+    clock = PARAMETER_RETRY_MS;
+    await load();
+
+    expect(oauthChatGptClientSecret()).toBe(SECRET);
+    const logged = writes.join("");
+    expect(logged).toContain(`${NAME} (AccessDeniedException)`);
+    // The error's message is never written: it can carry the value or an ARN.
+    expect(logged).not.toContain("arn:aws");
+    expect(logged).not.toContain("not authorized");
+    expect(logged).not.toContain(SECRET);
+  });
+
+  it("names an error that is not an Error without writing it", async () => {
+    const writes = captureStderr();
+    await chatGptSecretLoader(NAME, async () => Promise.reject(SECRET))();
+    expect(writes.join("")).toContain("(unknown error)");
+    expect(writes.join("")).not.toContain(SECRET);
+  });
+
+  it("does not disturb the state key's load, and is not disturbed by it", async () => {
+    const writes = captureStderr();
+    const failing = stateKeyLoader("/state", async () => Promise.reject(new Error("boom")));
+    const chatgpt = chatGptSecretLoader(NAME, async () => SECRET);
+
+    await Promise.all([failing(), chatgpt()]);
+
+    expect(oauthStateKey()).toBeUndefined();
+    expect(oauthChatGptClientSecret()).toBe(SECRET);
+    expect(writes.join("")).toContain("OAuth state key parameter /state");
+    expect(writes.join("")).not.toContain(SECRET);
+
+    resetOAuthChatGptClientSecretForTesting();
+    const state = stateKeyLoader("/state", async () => KEY);
+    const failingChatgpt = chatGptSecretLoader(NAME, async () => Promise.reject(new Error("boom")));
+    await Promise.all([state(), failingChatgpt()]);
+    expect(oauthStateKey()).toBe(KEY);
+    expect(oauthChatGptClientSecret()).toBeUndefined();
+  });
+
+  it("reads the parameter decrypted, by the same reader the state key uses", async () => {
+    const send = vi.fn(async () => ({ Parameter: { Value: SECRET } }));
+    expect(await readChatGptSecretParameter("/p", { send })).toBe(SECRET);
+    expect(send.mock.calls[0]?.[0].input).toEqual({ Name: "/p", WithDecryption: true });
+    expect(readChatGptSecretParameter).toBe(readStateKeyParameter);
   });
 });

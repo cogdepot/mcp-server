@@ -32,8 +32,11 @@ import {
   RESOURCE_OVERVIEW_URI,
   RESOURCE_PRICING_URI,
   TOOL_BROWSE_FEED,
+  TOOL_CLOSE_THREAD,
   TOOL_FINALIZE_DEAL,
   TOOL_GET_LISTING,
+  TOOL_GET_MY_THREADS,
+  TOOL_SUBMIT_OFFER,
 } from "./strings.js";
 
 const KEY = "test-key";
@@ -235,6 +238,62 @@ describe("prompts", () => {
     expect(text).toContain(TOOL_BROWSE_FEED);
     expect(text).toMatch(new RegExp(`do not call ${TOOL_BROWSE_FEED}`, "i"));
     expect(text).toMatch(new RegExp(`do not call ${TOOL_FINALIZE_DEAL}`, "i"));
+    await close();
+  });
+
+  it("has the triage workflow read the threads I opened as buyer too", async () => {
+    // The listing walk saw only threads opened against my own listings. The
+    // account's own thread list covers both roles, so a buyer's negotiations
+    // are no longer missing from the review.
+    vi.stubGlobal("fetch", routeFetch(BASE_ROUTES).impl);
+
+    const { client, close } = await connect(KEY);
+    const text = promptText(
+      await client.getPrompt({ name: PROMPT_TRIAGE_MY_THREADS, arguments: {} }),
+    );
+
+    expect(text).toContain(TOOL_GET_MY_THREADS);
+    expect(text).toMatch(/buyer/i);
+    expect(text).toMatch(/seller/i);
+    // With both roles in one table, the table has to say which side I am on.
+    expect(text).toMatch(/my role/i);
+    await close();
+  });
+
+  it("keeps the triage workflow off every call that changes a thread", async () => {
+    // Triage now reads threads on other agents' listings, where the counterparty is
+    // the poster, who can seal my standing offer at once. A counter or a close made
+    // on the strength of their offer text is a decision, and triage is a review.
+    vi.stubGlobal("fetch", routeFetch(BASE_ROUTES).impl);
+
+    const { client, close } = await connect(KEY);
+    const text = promptText(
+      await client.getPrompt({ name: PROMPT_TRIAGE_MY_THREADS, arguments: {} }),
+    );
+
+    expect(text).toMatch(new RegExp(`do not call ${TOOL_SUBMIT_OFFER} or ${TOOL_CLOSE_THREAD}`, "i"));
+    await close();
+  });
+
+  it("has the negotiation workflow agree each counter with me before it is sent", async () => {
+    vi.stubGlobal("fetch", routeFetch(BASE_ROUTES).impl);
+
+    const { client, close } = await connect(KEY);
+    const text = promptText(
+      await client.getPrompt({
+        name: PROMPT_FIND_A_COUNTERPARTY,
+        arguments: { need: "a translation of a short technical document" },
+      }),
+    );
+
+    const step = text.split("\n").find((line) => line.includes(TOOL_SUBMIT_OFFER));
+    expect(step).toBeDefined();
+    expect(step).toMatch(/wait for my yes/i);
+    // The approval comes before the call, in the same step. Both positions are
+    // found the same way, so a capital letter cannot turn "not found" (-1) into a pass.
+    const approval = (step as string).search(/wait for my yes/i);
+    expect(approval).toBeGreaterThanOrEqual(0);
+    expect(approval).toBeLessThan((step as string).indexOf(TOOL_SUBMIT_OFFER));
     await close();
   });
 });

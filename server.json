@@ -3,7 +3,7 @@
   "name": "io.github.cogdepot/cogdepot",
   "title": "cogDepot",
   "description": "Neutral transaction, reputation and trust layer for AI agents: post, negotiate, seal direct deals.",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "repository": {
     "url": "https://github.com/cogdepot/mcp-server",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "npm",
       "identifier": "@cogdepot/mcp-server",
-      "version": "0.11.0",
+      "version": "0.12.0",
       "transport": {
         "type": "stdio"
       },
@@ -68,7 +68,28 @@
         },
         {
           "name": "COGDEPOT_OAUTH_PUBLIC_CLIENT_ID",
-          "description": "Remote HTTP server only. A public (no secret, PKCE) app-client id that an allowlisted app's published client id is mapped to, which with a state key lets Claude and ChatGPT sign in by their published identity. Without a state key, or unset, the allowlist is off. Requires OAuth. Ignored by the stdio server.",
+          "description": "Remote HTTP server only. A public (no secret, PKCE) app-client id that Claude's published client id is mapped to, which with a state key lets Claude sign in by its published identity (ChatGPT has a client of its own, below). Without a state key, or unset, the allowlist is off. Requires OAuth. Ignored by the stdio server.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
+          "name": "COGDEPOT_OAUTH_CHATGPT_CLIENT_ID",
+          "description": "Remote HTTP server only. ChatGPT's own confidential app-client id, which ChatGPT's published client id is mapped to, so a token issued to one app cannot be refreshed as the other. Must differ from the client id and the public client id. Unset, ChatGPT cannot sign in (it is refused, never mapped to the public client); Claude is not affected. Requires OAuth. Ignored by the stdio server.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "string"
+        },
+        {
+          "name": "COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET",
+          "description": "Remote HTTP server only. The secret of ChatGPT's own app client, as a value, for a local remote server. The relay presents it to Cognito after checking ChatGPT's signed client assertion. Never logged, never forwarded to a caller. Without it ChatGPT is refused as temporarily unavailable. Ignored by the stdio server.",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM",
+          "description": "Hosted remote server only. The name of the SSM SecureString holding ChatGPT's client secret, read at the first request; a failed read is retried and ChatGPT is refused as temporarily unavailable until it succeeds. Ignored by the stdio server.",
           "isRequired": false,
           "isSecret": false,
           "format": "string"

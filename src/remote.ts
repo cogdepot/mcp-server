@@ -50,15 +50,20 @@ import {
   JWT_BEARER_ASSERTION_TYPE,
   NonceCache,
   assertionIssuer,
+  basicClientCredential,
   browserBindingCookie,
   browserBindingMatches,
+  cognitoClientFor,
   createClientAssertionVerifier,
+  oauthChatGptClientSecret,
   oauthStateKey,
   pinnedJwks,
+  setOAuthChatGptClientSecret,
   setOAuthStateKey,
   signRelayState,
   verifyRelayState,
   type AssertingClient,
+  type CognitoClient,
 } from "./oauth-relay.js";
 import {
   allowlistedClient,
@@ -72,6 +77,8 @@ import {
 } from "./oauth.js";
 import {
   OAUTH_AUTHORIZATION_SERVER_PATH,
+  OAUTH_APP_CLIENT_NOT_CONFIGURED,
+  OAUTH_APP_CLIENT_UNAVAILABLE,
   OAUTH_APP_STATE_REFUSED,
   OAUTH_AUTHORIZE_PATH,
   OAUTH_AUTHORIZE_SHAPE_REFUSED,
@@ -83,6 +90,7 @@ import {
   OAUTH_PUBLIC_CLIENT_REFUSED,
   OAUTH_REDIRECT_URI_REFUSED,
   OAUTH_RESOURCE_REFUSED,
+  OAUTH_TOKEN_ENDPOINT_REDIRECTED,
   OAUTH_TOKEN_PATH,
   REMOTE_API_KEY_HEADER,
   REMOTE_BATCH_REFUSED,
@@ -203,6 +211,9 @@ export function createRemoteHandler(): McpHttpHandler {
   // The OAuth relay's state key, as a value, for a local remote server. The
   // hosted one reads it from SSM instead (lambda.ts), which replaces this.
   setOAuthStateKey(process.env["COGDEPOT_OAUTH_STATE_KEY"]);
+  // ChatGPT's Cognito client secret, as a value, for a local remote server. The
+  // hosted one reads it from SSM instead (lambda.ts), which replaces this.
+  setOAuthChatGptClientSecret(process.env["COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET"]);
 
   const oauth = resolveOAuthConfig({
     issuer: process.env["COGDEPOT_OAUTH_ISSUER"],
@@ -211,6 +222,7 @@ export function createRemoteHandler(): McpHttpHandler {
     scopes: parseScopeList(process.env["COGDEPOT_OAUTH_SCOPES"]),
     requireSignIn: parseRequireSignIn(process.env["COGDEPOT_OAUTH_REQUIRE_SIGN_IN"]),
     publicClientId: process.env["COGDEPOT_OAUTH_PUBLIC_CLIENT_ID"],
+    chatgptClientId: process.env["COGDEPOT_OAUTH_CHATGPT_CLIENT_ID"],
   });
 
   if (!oauth) {
@@ -394,12 +406,13 @@ export function serveRobotsTxt(inner: McpHttpHandler): McpHttpHandler {
 
 /**
  * What relay mode needs beyond the config, each injectable so the gate is
- * testable offline. The defaults are the process's state key (set from the
- * environment or SSM), the allowlisted apps' pinned JWKS fetched live, and the
- * clock.
+ * testable offline. The defaults are the process's state key and ChatGPT's
+ * client secret (each set from the environment or SSM), the allowlisted apps'
+ * pinned JWKS fetched live, and the clock.
  */
 export interface RelayOptions {
   readonly stateKey?: () => string | undefined;
+  readonly chatgptClientSecret?: () => string | undefined;
   readonly assertionKeys?: (client: AssertingClient) => JWTVerifyGetKey;
   readonly nowSeconds?: () => number;
 }
@@ -494,6 +507,10 @@ export function gateWithOAuth(
   const nowSeconds = relayOptions.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
   const readStateKey = relayOptions.stateKey ?? oauthStateKey;
   const relayKey = (): string | undefined => (config.publicClientId ? readStateKey() : undefined);
+  // ChatGPT's own client is usable when its id is set and its secret is loaded.
+  // Read per request too: the hosted server loads the secret after this gate is
+  // built, and a failed read is retried.
+  const readChatGptSecret = relayOptions.chatgptClientSecret ?? oauthChatGptClientSecret;
   // Both built from the configured resource, never from a request's Host: the
   // callback must equal the one registered in Cognito byte for byte, and the
   // token endpoint is the audience a client assertion must name.
@@ -501,6 +518,7 @@ export function gateWithOAuth(
   const relay: RelayContext = {
     config,
     callbackUrl: `${base}${OAUTH_CALLBACK_PATH}`,
+    chatgptSecret: readChatGptSecret,
     usedStateNonces: new NonceCache(),
     verifyAssertion: createClientAssertionVerifier({
       tokenEndpoint: `${base}${OAUTH_TOKEN_PATH}`,
@@ -564,7 +582,11 @@ export function gateWithOAuth(
       if (request.method === "GET" && url.pathname === OAUTH_AUTHORIZATION_SERVER_PATH) {
         const upstream = await upstreamDiscovery();
         if (!upstream) return upstreamUnreachable();
-        return jsonResponse(authorizationServerMetadata(config, upstream, relayKey() !== undefined), 200);
+        const chatgptUsable = config.chatgptClientId !== undefined && readChatGptSecret() !== undefined;
+        return jsonResponse(
+          authorizationServerMetadata(config, upstream, relayKey() !== undefined, chatgptUsable),
+          200,
+        );
       }
 
       // Authorize: 302 the browser on to Cognito's hosted UI, forwarding the query
@@ -580,10 +602,10 @@ export function gateWithOAuth(
       // mode (a public client id and a state key) that pin cannot do it: an
       // allowlisted app signs in to every server with the same client id. So an
       // allowlisted app's `resource` must name this server (else 400
-      // `invalid_target`), its query is rebuilt for the public client, and the
-      // browser is given the binding cookie the callback requires; a query naming
-      // the public client itself is refused (see relayedAuthorizeQuery). Every
-      // other client id goes through as sent.
+      // `invalid_target`), its query is rebuilt for the app's own Cognito client,
+      // and the browser is given the binding cookie the callback requires; a
+      // query naming one of those Cognito clients itself is refused (see
+      // relayedAuthorizeQuery). Every other client id goes through as sent.
       if (request.method === "GET" && url.pathname === OAUTH_AUTHORIZE_PATH) {
         // An allowlisted app's client id is checked and mapped before anything is
         // fetched, so a refused redirect costs no upstream call.
@@ -617,8 +639,9 @@ export function gateWithOAuth(
       // from the body for the same reason it is stripped at authorize: Cognito
       // rejects it. In relay mode an allowlisted app's `resource` must first name
       // this server, as at authorize, its client id is mapped here too, and a
-      // private_key_jwt app's client assertion is checked here and not forwarded
-      // (see relayedTokenForm).
+      // private_key_jwt app's client assertion is checked here and not forwarded;
+      // that app's own confidential client is then authenticated to Cognito with
+      // its secret, which only the relay holds (see relayedTokenForm).
       if (request.method === "POST" && url.pathname === OAUTH_TOKEN_PATH) {
         const upstream = await upstreamDiscovery();
         const tokenEndpoint = upstream && upstreamEndpoint(upstream, "token_endpoint");
@@ -758,20 +781,40 @@ function jsonResponse(body: unknown, status: number): Response {
 }
 
 /**
+ * How a token request is authenticated to the upstream authorization server.
+ *
+ * - `caller`: the request goes as the caller sent it, its own Authorization
+ *   header included (client_secret_basic), or its form body (client_secret_post).
+ *   An unmapped client id, and a body that is not a form.
+ * - `none`: an allowlisted app mapped to the public client, which authenticates
+ *   with nothing. The caller's Authorization header is dropped.
+ * - `relay`: an allowlisted app mapped to its own confidential client, which the
+ *   relay authenticates with the secret only it holds (`authorization`). The
+ *   caller's Authorization header is dropped.
+ */
+type TokenForward =
+  | { readonly body: string; readonly auth: "caller" }
+  | { readonly body: string; readonly auth: "none" }
+  | { readonly body: string; readonly auth: "relay"; readonly authorization: string };
+
+/**
  * Forwards a token-endpoint request to the upstream authorization server and
  * returns its response verbatim. The client's own authentication rides along as
  * it sent it - the Authorization header for client_secret_basic, the form body
  * for client_secret_post - so the tokens Cognito mints are returned unchanged. An
  * unreachable upstream answers 502; every other status is passed through, since a
  * 400 invalid_grant from Cognito is a real answer the client must see. A form
- * body from an allowlisted app is mapped to the public client first (see
- * relayedTokenForm), and then no Authorization header is forwarded: that client
- * authenticates with method none.
+ * body from an allowlisted app is mapped to that app's Cognito client first (see
+ * relayedTokenForm), and then the caller's Authorization header is not
+ * forwarded: the public client authenticates with method none, and a confidential
+ * one with the relay's own credential, sent with no redirect followed so the
+ * secret cannot go anywhere the token endpoint points it, and a redirect answered
+ * as an upstream failure.
  */
 async function proxyToken(
   tokenEndpoint: string,
   request: Request,
-  mapForm: (form: string) => Promise<{ body: string; mapped: boolean } | Response>,
+  mapForm: (form: string) => Promise<TokenForward | Response>,
 ): Promise<Response> {
   const contentType = request.headers.get("content-type") ?? "application/x-www-form-urlencoded";
   // Our own User-Agent, deliberately: the inbound client's headers are not
@@ -787,17 +830,30 @@ async function proxyToken(
   // leg for why), but only from a form body - a non-form body is forwarded as-is.
   const rawBody = await request.text();
   const isForm = contentType.includes("application/x-www-form-urlencoded");
-  const relayed = isForm
+  const forward: TokenForward | Response = isForm
     ? await mapForm(rawBody)
-    : { body: rawBody, mapped: false };
-  if (relayed instanceof Response) return relayed;
-  const requestBody = relayed.body;
-  if (authorization && !relayed.mapped) headers["authorization"] = authorization;
+    : { body: rawBody, auth: "caller" };
+  if (forward instanceof Response) return forward;
+  if (forward.auth === "relay") headers["authorization"] = forward.authorization;
+  else if (forward.auth === "caller" && authorization) headers["authorization"] = authorization;
   let upstream: Response;
   try {
-    upstream = await fetch(tokenEndpoint, { method: "POST", headers, body: requestBody });
+    upstream = await fetch(
+      tokenEndpoint,
+      forward.auth === "relay"
+        ? { method: "POST", headers, body: forward.body, redirect: "manual" }
+        : { method: "POST", headers, body: forward.body },
+    );
   } catch {
     return jsonResponse({ error: "server_error", error_description: "token endpoint is unreachable" }, 502);
+  }
+  // Only an authenticated request has a secret worth protecting here, and the
+  // token endpoint has no reason to redirect it: whatever it says, it is not an
+  // answer to relay on, and its location is never followed or passed on.
+  if (forward.auth === "relay" && (upstream.status < 200 || (upstream.status >= 300 && upstream.status < 400))) {
+    await upstream.body?.cancel();
+    process.stderr.write(`mcp: token endpoint answered ${upstream.status} to an authenticated request; not followed\n`);
+    return jsonResponse({ error: "server_error", error_description: OAUTH_TOKEN_ENDPOINT_REDIRECTED }, 502);
   }
   const body = await upstream.text();
   if (upstream.status >= 400) {
@@ -806,10 +862,16 @@ async function proxyToken(
     // token) plus the NAMES of the form fields the client sent (values redacted,
     // so neither the code nor the client_secret is ever written). This pinpoints a
     // missing redirect_uri, an unsupported `resource` param, a PKCE mismatch, etc.
+    // client-auth says `relay` where the relay's own credential was used (which
+    // is never written, nor is the header it travels in), and otherwise whether
+    // the caller sent an Authorization header (`header`) or not (`body`). For an
+    // app mapped to the public client that header was dropped, and Cognito saw
+    // no client authentication either way.
     const fieldNames = tokenFieldNames(rawBody, contentType);
+    const clientAuth = forward.auth === "relay" ? "relay" : authorization ? "header" : "body";
     process.stderr.write(
       `mcp: token exchange refused ${upstream.status}: ${body.replace(/[\r\n]+/g, " ").slice(0, 300)} ` +
-        `[client-auth=${authorization ? "header" : "body"}] [fields=${fieldNames}]\n`,
+        `[client-auth=${clientAuth}] [fields=${fieldNames}]\n`,
     );
   }
   return new Response(body, {
@@ -834,6 +896,8 @@ interface RelayContext {
   readonly config: OAuthConfig;
   /** This server's own callback, as registered in Cognito. */
   readonly callbackUrl: string;
+  /** ChatGPT's Cognito client secret as loaded now, or undefined (read per request). */
+  readonly chatgptSecret: () => string | undefined;
   /** State nonces this container has accepted (per container; see oauth-relay.ts). */
   readonly usedStateNonces: NonceCache;
   readonly verifyAssertion: (assertion: string, client: AssertingClient) => Promise<void>;
@@ -841,12 +905,17 @@ interface RelayContext {
 
 /**
  * The authorize query to forward, with an allowlisted app's client id swapped
- * for the public client id, or the refusal to answer instead.
+ * for the id of its own Cognito client (see cognitoClientFor), or the refusal to
+ * answer instead.
  *
  * Applies only in relay mode (a public client id and a state key) and when
  * `client_id` names an allowlisted app exactly; anything else returns the query
- * unchanged, byte for byte, except a query naming the public client id itself,
- * which is refused 400 `invalid_request` in place. The app's `redirect_uri`
+ * unchanged, byte for byte, except a query naming a Cognito client id the relay
+ * maps to (the public one, or ChatGPT's own) itself, which is refused 400
+ * `invalid_request` in place. An app whose own Cognito client has no id is
+ * refused 400 `unauthorized_client`, and one whose client secret is not loaded
+ * 503 `temporarily_unavailable`, both before anything else is looked at and
+ * never by falling back to another app's client. The app's `redirect_uri`
  * must appear once and be one its pinned document lists. Otherwise the answer
  * is a 400 `invalid_request` in
  * place: RFC 6749 4.1.2.1 forbids redirecting to a redirect URI that did not
@@ -873,17 +942,21 @@ function relayedAuthorizeQuery(
   nowSeconds: number,
 ): { query: string; setCookie?: string } | Response {
   const unchanged = { query: withoutResourceParam(rawQuery) };
-  const { publicClientId } = relay.config;
+  const { publicClientId, chatgptClientId } = relay.config;
   if (!publicClientId || stateKey === undefined) return unchanged;
   const params = new URLSearchParams(rawQuery);
-  // The public client itself, named by a caller: only the relay sends it, and
-  // straight to Cognito, so passing it through would only hand Cognito a query
-  // without the fixed list below. Refused in place, like the other refusals.
-  if (params.getAll("client_id").includes(publicClientId)) {
+  // A Cognito client of the relay's own, named by a caller: only the relay sends
+  // these, and straight to Cognito, so passing one through would only hand
+  // Cognito a query without the fixed list below. Refused in place, like the
+  // other refusals.
+  const named = params.getAll("client_id");
+  if (named.includes(publicClientId) || (chatgptClientId !== undefined && named.includes(chatgptClientId))) {
     return jsonResponse({ error: "invalid_request", error_description: OAUTH_PUBLIC_CLIENT_REFUSED }, 400);
   }
   const client = allowlistedClient(params.get("client_id"));
   if (!client) return unchanged;
+  const cognito = cognitoClientFor(client, { publicClientId, chatgptClientId }, relay.chatgptSecret());
+  if (cognito.status !== "ready") return unusableCognitoClient(cognito);
   if (!resourcesNameThisServer(params, relay.config)) {
     return jsonResponse({ error: "invalid_target", error_description: OAUTH_RESOURCE_REFUSED }, 400);
   }
@@ -898,7 +971,8 @@ function relayedAuthorizeQuery(
     return jsonResponse({ error: "invalid_request", error_description: OAUTH_APP_STATE_REFUSED }, 400);
   }
   // The rest of what Cognito is sent: one each, a code flow, PKCE with S256 (the
-  // public client has no secret, so the verifier is the only proof of the code).
+  // public client has no secret, so the verifier is the only proof of the code;
+  // ChatGPT's confidential client has one, and PKCE binds the code besides).
   const single = (name: string): string | undefined => {
     const values = params.getAll(name);
     return values.length === 1 ? values[0] : undefined;
@@ -924,7 +998,7 @@ function relayedAuthorizeQuery(
   );
   const forwarded = new URLSearchParams({
     response_type: "code",
-    client_id: publicClientId,
+    client_id: cognito.clientId,
     redirect_uri: relay.callbackUrl,
     ...(scopes[0] !== undefined ? { scope: scopes[0] } : {}),
     state: signedState,
@@ -1024,13 +1098,21 @@ function callbackRefused(reason: string): Response {
 
 /**
  * The token form to forward, with an allowlisted app's client id swapped for the
- * public client id, or the refusal to answer instead.
+ * id of its own Cognito client (see cognitoClientFor), or the refusal to answer
+ * instead.
  *
  * Same scope as relayedAuthorizeQuery: unchanged outside relay mode, and unless
  * the request names an allowlisted app, by `client_id` or, for a client
  * assertion with no `client_id`, by the assertion's `iss`. Every grant is
- * mapped, so a refresh keeps working after the first hour.
+ * mapped, so a refresh keeps working after the first hour. A client id that
+ * names a Cognito client directly, ChatGPT's own included, is no allowlisted app
+ * and goes through as sent, with no secret attached: Cognito refuses it for want
+ * of one.
  *
+ * - An app whose own Cognito client has no id is answered 400
+ *   `unauthorized_client`, and one whose client secret is not loaded 503
+ *   `temporarily_unavailable`: before its assertion is looked at, so a refusal
+ *   spends no `jti`, and never by falling back to another app's client.
  * - An app that authenticates with private_key_jwt must send exactly one JWT
  *   client assertion, checked in full on every grant (see
  *   createClientAssertionVerifier), or the answer is 401 `invalid_client`.
@@ -1040,17 +1122,20 @@ function callbackRefused(reason: string): Response {
  * - Every RFC 8707 `resource`, on every grant, must be on this server's origin,
  *   or the answer is 400 `invalid_target` (see resourcesNameThisServer). It is
  *   then dropped, as Cognito rejects it.
- * - The assertion is not forwarded: Cognito sees the public client, which
- *   authenticates with nothing. The code and `code_verifier` go through
- *   untouched, so Cognito checks PKCE as before.
+ * - The assertion is not forwarded. Claude's public client authenticates with
+ *   nothing. ChatGPT's confidential client authenticates with the relay's own
+ *   credential, built only here, after every check above has passed; anything the
+ *   caller sent to authenticate (an Authorization header, a `client_secret`
+ *   field) is dropped. The code and `code_verifier` go through untouched, so
+ *   Cognito checks PKCE as before.
  */
 async function relayedTokenForm(
   form: string,
   relay: RelayContext,
   stateKey: string | undefined,
-): Promise<{ body: string; mapped: boolean } | Response> {
-  const unchanged = { body: withoutResourceParam(form), mapped: false };
-  const { publicClientId } = relay.config;
+): Promise<TokenForward | Response> {
+  const unchanged: TokenForward = { body: withoutResourceParam(form), auth: "caller" };
+  const { publicClientId, chatgptClientId } = relay.config;
   if (!publicClientId || stateKey === undefined) return unchanged;
   const params = new URLSearchParams(form);
   const named = params.getAll("client_id");
@@ -1069,6 +1154,10 @@ async function relayedTokenForm(
   if (named.length > 1) {
     return jsonResponse({ error: "invalid_request", error_description: OAUTH_CLIENT_ID_REPEATED }, 400);
   }
+  // Before the assertion, which spends a `jti` once it verifies: an app that
+  // cannot be served right now keeps its assertion for the retry.
+  const cognito = cognitoClientFor(client, { publicClientId, chatgptClientId }, relay.chatgptSecret());
+  if (cognito.status !== "ready") return unusableCognitoClient(cognito);
 
   if (client.tokenEndpointAuthMethod === "private_key_jwt") {
     const assertion = assertions[0];
@@ -1099,8 +1188,29 @@ async function relayedTokenForm(
   params.delete("resource");
   params.delete("client_assertion");
   params.delete("client_assertion_type");
-  params.set("client_id", publicClientId);
-  return { body: params.toString(), mapped: true };
+  params.set("client_id", cognito.clientId);
+  if (cognito.secret === undefined) return { body: params.toString(), auth: "none" };
+  // The confidential client: the relay, not the caller, authenticates it.
+  params.delete("client_secret");
+  return {
+    body: params.toString(),
+    auth: "relay",
+    authorization: basicClientCredential(cognito.clientId, cognito.secret),
+  };
+}
+
+/**
+ * The answer for an allowlisted app whose own Cognito client cannot be used (see
+ * cognitoClientFor), in place, before a redirect and before anything reaches
+ * Cognito. Logs which, never a value.
+ */
+function unusableCognitoClient(client: Exclude<CognitoClient, { status: "ready" }>): Response {
+  if (client.status === "not_configured") {
+    process.stderr.write("mcp: sign-in refused: the app's own Cognito client id is not configured\n");
+    return jsonResponse({ error: "unauthorized_client", error_description: OAUTH_APP_CLIENT_NOT_CONFIGURED }, 400);
+  }
+  process.stderr.write("mcp: sign-in refused: the app's Cognito client secret is not loaded\n");
+  return jsonResponse({ error: "temporarily_unavailable", error_description: OAUTH_APP_CLIENT_UNAVAILABLE }, 503);
 }
 
 /**

@@ -238,7 +238,9 @@ describe("createCognitoVerifier", () => {
 describe("the published-identity allowlist", () => {
   const CLAUDE = "https://claude.ai/oauth/mcp-oauth-client-metadata";
   const PUBLIC_CLIENT_ID = "the-public-app-client";
+  const CHATGPT_CLIENT_ID = "the-chatgpt-app-client";
   const WITH_PUBLIC: OAuthConfig = { ...CONFIG, publicClientId: PUBLIC_CLIENT_ID };
+  const WITH_CHATGPT: OAuthConfig = { ...WITH_PUBLIC, chatgptClientId: CHATGPT_CLIENT_ID };
 
   const upstream = {
     issuer: ISSUER,
@@ -254,14 +256,25 @@ describe("the published-identity allowlist", () => {
         clientId: CLAUDE,
         redirectUris: ["https://claude.ai/api/mcp/auth_callback"],
         tokenEndpointAuthMethod: "none",
+        cognitoClient: "public",
       },
       {
         clientId: "https://chatgpt.com/oauth/client.json",
         redirectUris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
         tokenEndpointAuthMethod: "private_key_jwt",
         jwksUri: "https://chatgpt.com/oauth/jwks.json",
+        cognitoClient: "chatgpt",
       },
     ]);
+  });
+
+  it("maps Claude to the public Cognito client and ChatGPT to its own, never the same one", () => {
+    expect(ALLOWLISTED_CLIENTS.map((entry) => entry.cognitoClient)).toEqual(["public", "chatgpt"]);
+    // The confidential mapping exists only on an app that proves itself with an
+    // assertion, so an unauthenticated app can never reach the secret.
+    for (const entry of ALLOWLISTED_CLIENTS) {
+      if (entry.cognitoClient === "chatgpt") expect(entry.tokenEndpointAuthMethod).toBe("private_key_jwt");
+    }
   });
 
   it("finds each app by its exact client id", () => {
@@ -272,7 +285,7 @@ describe("the published-identity allowlist", () => {
   });
 
   it("advertises the iss parameter, private_key_jwt and its algorithms only in relay mode", () => {
-    const relayDoc = authorizationServerMetadata(WITH_PUBLIC, upstream, true);
+    const relayDoc = authorizationServerMetadata(WITH_CHATGPT, upstream, true, true);
     expect(relayDoc["authorization_response_iss_parameter_supported"]).toBe(true);
     expect(relayDoc["token_endpoint_auth_methods_supported"]).toEqual([
       "client_secret_basic",
@@ -285,6 +298,9 @@ describe("the published-identity allowlist", () => {
     expect(relayDoc["client_id_metadata_document_supported"]).toBe(true);
     // A public client id without a state key turns nothing on: the allowlist is off.
     expect(authorizationServerMetadata(WITH_PUBLIC, upstream)).toStrictEqual(
+      authorizationServerMetadata(CONFIG, upstream),
+    );
+    expect(authorizationServerMetadata(WITH_CHATGPT, upstream, false, true)).toStrictEqual(
       authorizationServerMetadata(CONFIG, upstream),
     );
     // Relay mode needs a public client id; without one the document is the old one.
@@ -321,6 +337,49 @@ describe("the published-identity allowlist", () => {
         /public client id is set but OAuth is not configured/,
       );
     });
+
+    it("carries ChatGPT's client id when one is set, trimmed", () => {
+      const config = resolveOAuthConfig({
+        ...BASE,
+        publicClientId: PUBLIC_CLIENT_ID,
+        chatgptClientId: `  ${CHATGPT_CLIENT_ID}\n`,
+      });
+      expect(config?.chatgptClientId).toBe(CHATGPT_CLIENT_ID);
+      expect(config?.publicClientId).toBe(PUBLIC_CLIENT_ID);
+    });
+
+    it("resolves to exactly the old configuration when ChatGPT's client id is unset or blank", () => {
+      const expected = { ...BASE, scopes: [], requireSignIn: false };
+      for (const chatgptClientId of [undefined, "", "  \n"]) {
+        expect(resolveOAuthConfig({ ...BASE, chatgptClientId }), String(chatgptClientId)).toStrictEqual(expected);
+      }
+    });
+
+    it("takes ChatGPT's client id without a public client id: Claude's side is not its concern", () => {
+      expect(resolveOAuthConfig({ ...BASE, chatgptClientId: CHATGPT_CLIENT_ID })?.chatgptClientId).toBe(
+        CHATGPT_CLIENT_ID,
+      );
+    });
+
+    it("refuses ChatGPT's client id with no OAuth to relay it through", () => {
+      expect(() => resolveOAuthConfig({ chatgptClientId: CHATGPT_CLIENT_ID })).toThrow(
+        /ChatGPT client id is set but OAuth is not configured/,
+      );
+    });
+
+    it.each([
+      ["the client id", { clientId: CLIENT_ID }, CLIENT_ID],
+      ["the public client id", { publicClientId: PUBLIC_CLIENT_ID }, PUBLIC_CLIENT_ID],
+      ["the public client id, differing in surrounding space", { publicClientId: PUBLIC_CLIENT_ID }, ` ${PUBLIC_CLIENT_ID} `],
+    ])("refuses ChatGPT's client id equal to %s, which would put the apps back on one client", (_, other, shared) => {
+      expect(() => resolveOAuthConfig({ ...BASE, ...other, chatgptClientId: shared })).toThrow(
+        /ChatGPT client id must differ/,
+      );
+    });
+
+    it("leaves the public client id equal to the client id alone, as it always was", () => {
+      expect(resolveOAuthConfig({ ...BASE, publicClientId: CLIENT_ID })?.publicClientId).toBe(CLIENT_ID);
+    });
   });
 
   describe("authorizationServerMetadata", () => {
@@ -336,15 +395,24 @@ describe("the published-identity allowlist", () => {
       });
     });
 
-    it("advertises both signals Claude checks in relay mode", () => {
+    it("advertises both signals Claude checks in relay mode, whatever ChatGPT's client is", () => {
       const doc = authorizationServerMetadata(WITH_PUBLIC, upstream, true);
       expect(doc["client_id_metadata_document_supported"]).toBe(true);
+      expect(doc["authorization_response_iss_parameter_supported"]).toBe(true);
       expect(doc["token_endpoint_auth_methods_supported"]).toEqual([
         "client_secret_basic",
         "client_secret_post",
         "none",
-        "private_key_jwt",
       ]);
+      expect(doc).not.toHaveProperty("token_endpoint_auth_signing_alg_values_supported");
+      // The same Claude-facing fields, with ChatGPT's id set but its secret not loaded.
+      for (const field of [
+        "client_id_metadata_document_supported",
+        "authorization_response_iss_parameter_supported",
+        "token_endpoint_auth_methods_supported",
+      ]) {
+        expect(authorizationServerMetadata(WITH_CHATGPT, upstream, true, false)[field], field).toEqual(doc[field]);
+      }
       // Upstream's own list is not mutated.
       expect(upstream.token_endpoint_auth_methods_supported).toEqual(["client_secret_basic", "client_secret_post"]);
     });
@@ -352,15 +420,19 @@ describe("the published-identity allowlist", () => {
     it("keeps RFC 8414's default method when upstream states none, and never lists none twice", () => {
       const { token_endpoint_auth_methods_supported: _omitted, ...withoutMethods } = upstream;
       expect(
-        authorizationServerMetadata(WITH_PUBLIC, withoutMethods, true)["token_endpoint_auth_methods_supported"],
+        authorizationServerMetadata(WITH_CHATGPT, withoutMethods, true, true)["token_endpoint_auth_methods_supported"],
       ).toEqual(["client_secret_basic", "none", "private_key_jwt"]);
       expect(
         authorizationServerMetadata(
-          WITH_PUBLIC,
+          WITH_CHATGPT,
           { ...upstream, token_endpoint_auth_methods_supported: ["none", 7, "client_secret_basic"] },
+          true,
           true,
         )["token_endpoint_auth_methods_supported"],
       ).toEqual(["none", "client_secret_basic", "private_key_jwt"]);
+      expect(
+        authorizationServerMetadata(WITH_PUBLIC, withoutMethods, true)["token_endpoint_auth_methods_supported"],
+      ).toEqual(["client_secret_basic", "none"]);
     });
   });
 
@@ -376,6 +448,34 @@ describe("the published-identity allowlist", () => {
       expect((await verifier.verifyAccessToken(await accessToken())).clientId).toBe(CLIENT_ID);
     });
 
+    it("accepts a token issued to ChatGPT's own client when it is configured, and reports that client", async () => {
+      const verifier = createCognitoVerifier(WITH_CHATGPT, getKey);
+      const info = await verifier.verifyAccessToken(await accessToken({ client_id: CHATGPT_CLIENT_ID }));
+      expect(info.clientId).toBe(CHATGPT_CLIENT_ID);
+    });
+
+    it("accepts every configured client's token and refuses a fourth", async () => {
+      const verifier = createCognitoVerifier(WITH_CHATGPT, getKey);
+      for (const clientId of [CLIENT_ID, PUBLIC_CLIENT_ID, CHATGPT_CLIENT_ID]) {
+        expect((await verifier.verifyAccessToken(await accessToken({ client_id: clientId }))).clientId).toBe(clientId);
+      }
+      await expect(
+        verifier.verifyAccessToken(await accessToken({ client_id: "some-other-client" })),
+      ).rejects.toThrow(/different client/i);
+    });
+
+    it("refuses ChatGPT's client's token where none is configured, and an unset id never matches", async () => {
+      for (const config of [CONFIG, WITH_PUBLIC]) {
+        const verifier = createCognitoVerifier(config, getKey);
+        await expect(
+          verifier.verifyAccessToken(await accessToken({ client_id: CHATGPT_CLIENT_ID })),
+        ).rejects.toThrow(/different client/i);
+        await expect(
+          verifier.verifyAccessToken(await accessToken({ client_id: undefined })),
+        ).rejects.toThrow(/different client/i);
+      }
+    });
+
     it("refuses the public client's token where none is configured", async () => {
       const verifier = createCognitoVerifier(CONFIG, getKey);
       await expect(
@@ -384,7 +484,7 @@ describe("the published-identity allowlist", () => {
     });
 
     it("refuses a token with no client_id claim, configured or not", async () => {
-      for (const config of [CONFIG, WITH_PUBLIC]) {
+      for (const config of [CONFIG, WITH_PUBLIC, WITH_CHATGPT]) {
         const verifier = createCognitoVerifier(config, getKey);
         await expect(
           verifier.verifyAccessToken(await accessToken({ client_id: undefined })),

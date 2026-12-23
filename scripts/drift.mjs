@@ -402,9 +402,10 @@ if (!discoveryResponse.ok) {
 // instrument here.
 const REMOTE_MCP_URL = "https://mcp.cogdepot.com";
 
-// Shared with assert-deployed-version.mjs, which deploy.yml runs against the tag
-// it just shipped. Two inline copies of one request is how the release gate and
-// this guard would come to disagree about what "deployed" means.
+// Shared with assert-deployed-version.mjs, which deploy.yml runs against a stage
+// after it deploys the tag there, and against staging before it deploys production.
+// Two inline copies of one request is how the release gate and this guard would come
+// to disagree about what "deployed" means.
 const { deployedVersion } = await import("./deployed-version.mjs");
 
 try {

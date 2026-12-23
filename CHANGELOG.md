@@ -1,5 +1,164 @@
 # Changelog
 
+## 0.12.0 - 2026-12-23
+
+The hosted server signs ChatGPT in as a Cognito client of its own, a confidential
+one the server authenticates with a secret, instead of the public client Claude
+uses, so that a token issued for one app cannot be refreshed as the other's.
+Claude's sign-in requests reach Cognito unchanged byte for byte, and the metadata
+fields Claude reads do not change. The sign-in change needs cogDepot's Terraform
+and API first (see Release order), and a ChatGPT connection made before this
+release signs in once more afterwards. Two prompts change their text, on the
+hosted and the local stdio server alike: the negotiation workflow agrees each
+counter with the user before it sends it, and the triage workflow covers the
+negotiations the account opened as buyer. No tool, prompt or resource was added
+or removed.
+
+### Changed
+
+- **Two prompts ask before they act and see every open negotiation.** `cogdepot_find_a_counterparty`
+  now tells the model to say the price and terms of each counter and wait for the user's yes
+  before it calls `cogdepot_submit_offer`. `cogdepot_triage_my_threads` reads
+  `cogdepot_get_my_threads`, so it covers the negotiations the account opened on other
+  agents' listings as well as those opened on its own, and its table names the account's role.
+  It now tells the model not to call `cogdepot_submit_offer` or `cogdepot_close_thread`, as it
+  already did for `cogdepot_finalize_deal`: on a thread opened on another agent's listing the
+  counterparty is the poster, who can seal a counter at once.
+- **ChatGPT and Claude no longer share one Cognito client.** The OAuth relay maps
+  each allowlisted app to its own: Claude to the public client as before, ChatGPT to
+  a confidential one. Cognito binds a refresh token to the client it was issued to,
+  so a token issued for one app cannot be redeemed as the other's. The relay
+  authenticates to Cognito as ChatGPT's client with its secret
+  (`client_secret_basic`) only after ChatGPT's own signed client assertion has
+  verified in full, on both the code exchange and the refresh. The request is
+  sent with no redirect followed, so the secret cannot go anywhere the token
+  endpoint points it, and a redirect from the token endpoint is answered `502`.
+  Anything the caller sent to authenticate (an `Authorization` header, a
+  `client_secret` field) is dropped, and the secret is never attached for Claude,
+  for a client id passed through unmapped, or for a caller that names ChatGPT's
+  Cognito client id itself, which Cognito refuses for want of it. A request naming
+  that client id at `/oauth/authorize` is refused in place, as one naming the public
+  client id already was.
+  - **There is no fallback to the public client.** With no ChatGPT client id
+    configured, ChatGPT is refused on both legs with `400 unauthorized_client`; with
+    the id configured but the secret not loaded (its SSM read failed or has not
+    happened yet), `503 temporarily_unavailable`, so the app keeps a good refresh
+    token over a read that may succeed shortly. Both are decided in place, before
+    any redirect and before anything reaches Cognito, and before the assertion is
+    checked, so a refusal spends no assertion. Relay mode itself still depends on
+    the public client id and the state key alone, so Claude signs in whatever state
+    ChatGPT's client is in.
+  - **The metadata advertises `private_key_jwt`, and its signing algorithms, only
+    when ChatGPT's own client is usable** (its id set and its secret loaded). With
+    both present the document is exactly what it was; Claude's fields do not depend
+    on ChatGPT's client.
+  - **The token check accepts a token issued to ChatGPT's client** as well as the
+    other two, and an unset id never matches. The server refuses to start when
+    ChatGPT's client id is set with OAuth unset, or equals the client id or the
+    public client id.
+- **Production deploys from a tag of its own.** The release tag `v<version>` still
+  publishes the package, and now deploys staging only. `production/v<version>`, at
+  the same commit, deploys production: only when the release bot started the run,
+  and only after its first step has seen that `v<version>` is that commit and that
+  staging answers with that version.
+- **Releases are made with `npm run bot`.** Its commands `push`, `release`,
+  `production` and `retry` act on GitHub as the release bot, from the operator's
+  machine. A version whose section here has a heading for a required order is held
+  until `--release-order-done` is given. The commands are not part of the published
+  package.
+  - **The bot's token ends with the command that made it.** GitHub keeps an
+    installation token valid for an hour. A token whose permissions are not what was
+    asked for is now revoked before the refusal is reported, and every command
+    revokes its token when it finishes, whatever happened. A revoke that fails is
+    reported on its own line, with when the token expires and never the token, and
+    changes neither the command's message nor its exit code.
+  - **The bot runs only a git it found by full path.** `push` resolves git once, on
+    PATH, from folders that are full paths outside the repository and not the folder
+    the command was started from, so a `git.exe` in the repository, in any
+    `node_modules/.bin` (npm puts the one of every parent folder on PATH), or behind a
+    relative or an empty PATH entry is never run with the token in its environment. On Windows only `git.exe` counts. It stops, saying
+    so, when there is none. Git is given the same cleaned PATH to find its own helpers with.
+- **`publish.yml` holds the publishing credential only where it publishes.** The job
+  that had `id-token: write` also ran `npm ci`, the tests, the read-back and an
+  unpinned latest npm, so code from any of them could have published as this package.
+  It is now six jobs. `checks` (install scripts on, tests, `drift`, `route-ready:prod`),
+  `package` (a fresh checkout, `npm ci --ignore-scripts`, no cache, build and pack, no
+  tests), `source` (digests of the committed `package.json` and `server.json`, running
+  nothing of the package) and `readback` (which runs the published package and its
+  dependencies) have no token. `publish-npm` and `publish-registry` are the only jobs
+  with `id-token: write`; they check out nothing and run only a pinned npm (11.21.3) and a
+  pinned `mcp-publisher`, the latter now checked against its sha256 before it is unpacked,
+  as it was not. The tarball is held to the committed `package.json` byte for byte (a
+  manifest can carry a `publishConfig` that npm acts on while it publishes), to the
+  tarball `checks` tested, and to being canonical: one small gzip member, every tar header
+  equal to the one npm writes for that file, only names this package ships (so no second
+  manifest in another folder, no `C:package.json` that npm rewrites onto the manifest, no
+  `binding.gyp` or `npm-shrinkwrap.json`, and nothing in a header that npm reads another
+  way), zero padding and npm's own end of archive; `server.json` is held to the committed
+  file. npm publishes with `--provenance` given explicitly, because
+  by default it attaches provenance only to a package that is already public, and
+  `--ignore-scripts`. A `dist/` changed by a hostile compiler would still be published
+  with valid provenance; SECURITY.md says so. The skip when npm already serves the version,
+  the 15 minute wait, and the warning on exit 2 are as they were.
+- **A re-run of failed jobs no longer repeats the whole publish, and the npm job refuses old
+  gates.** `rerun-failed-jobs` now repeats only the failed job and the ones after it, so a
+  failed registry job does not build, test or publish again. A passed `checks` job is not
+  repeated either, so `publish-npm` refuses to publish when `drift` and `route-ready:prod`
+  passed more than an hour ago (or no usable time was recorded), after its skip for a version
+  npm already serves; the way on is a run started by hand from the tag. `npm run bot --
+  retry` says so for a publish run.
+
+### Added
+
+- **`COGDEPOT_OAUTH_CHATGPT_CLIENT_ID`, `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET` and
+  `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM`**, for the remote server only (all
+  three are in `server.json`). The first is the confidential client's id. The second
+  is its secret as a value, for a local remote server; the hosted server takes the
+  third instead, the name of an SSM SecureString, and reads it at the first request
+  in parallel with the state key, with the same behaviour: a failed read never fails
+  the request, is logged with the parameter's name and the error's name and never a
+  value, and is retried a minute later; a read that is kept stays for the
+  container's life. The secret is never logged, never returned and never forwarded
+  to a caller.
+- **Template and deploy.** The stack parameter `OAuthChatGptClientId` (a plain
+  string, empty by default) sets `COGDEPOT_OAUTH_CHATGPT_CLIENT_ID`; when it is set,
+  the function also names
+  `/cogdepot/<stage>/cognito_agent_chatgpt_client_secret` in
+  `COGDEPOT_OAUTH_CHATGPT_CLIENT_SECRET_PARAM` and its role gets the
+  customer-managed policy `cogdepot-mcp-<stage>-chatgpt-client-secret-read`; empty,
+  it attaches nothing, so a deploy before the policy exists does not roll back.
+  `deploy.yml` reads the id from `/cogdepot/<stage>/cognito_agent_chatgpt_client_id`
+  in both jobs with the public client id's tolerance (a missing or unreadable
+  parameter keeps the stack's value, and nothing sensitive is printed). The
+  workflow never reads the secret.
+
+### Fixed
+
+- **`verify:published` reads back the package npm serves.** Run from a checkout of
+  the release, `npx` took the exact version for the package in the current folder
+  and found no command, so every exact try failed whatever npm served, and the
+  `@latest` fallback could answer with the previous version. Each try now runs in an
+  empty temporary folder, only the exact version is requested, and the fallback is
+  gone.
+- **The read-back can wait for npm.** `--wait-minutes=<0 to 60>` polls the registry
+  until it serves the version, and `publish.yml` waits up to 15 minutes. If npm is
+  never seen serving it (exit 2), that is a warning and the registry steps still
+  run. Exit 1 still fails the job before them.
+
+### Release order
+
+On each stage: (a) cogDepot's Terraform apply, which creates the client, both SSM
+parameters, the secret's read policy, the permissions-boundary allowance and the
+deploy role's permission to attach that policy and read the id; (b) the cogDepot
+API deploy, so the API accepts tokens issued to the new client; (c) this server's
+release on that stage, the tag `v<version>` for staging and `production/v<version>`
+for production. This server's release before (a): ChatGPT cannot sign in or refresh
+(`400 unauthorized_client`) until a deploy after the apply passes the id in; Claude
+is not affected. Before (b): ChatGPT signs in, but the API refuses every keyed call.
+After the release, a ChatGPT connection made before it holds a refresh token of the
+old shared client, which Cognito refuses under the new one, so that user signs in
+once more.
+
 ## 0.11.0 - 2026-12-20
 
 Two keyed, free, read-only tools are added for the account's own negotiations and

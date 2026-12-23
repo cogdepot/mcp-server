@@ -2,8 +2,9 @@
  * Checks that the version npm actually serves is the one this repository meant
  * to ship.
  *
- *   node scripts/verify-published.mjs           # version from package.json
+ *   node scripts/verify-published.mjs                          # version from package.json
  *   node scripts/verify-published.mjs 0.7.0
+ *   node scripts/verify-published.mjs 0.7.0 --wait-minutes=10  # in either order
  *
  * Everything else in this repository tests the SOURCE. This installs the
  * published tarball by name and version, the way a stranger's client does, and
@@ -20,26 +21,41 @@
  * tools are not advertised without one, and every assertion here reads a
  * tools/list response, which is built before any request leaves the process.
  *
- * Exit codes: 0 the published package is what was intended, 1 it is not, 2 the
- * check could not be completed.
+ * `--wait-minutes=<n>` (a whole number from 0 to 60, default 0) first polls the
+ * npm registry until it serves the version, for at most that long, before any
+ * `npx` is started. See scripts/npm-propagation.mjs.
+ *
+ * Exit codes: 0 the published package is what was intended; 1 it is not, or the
+ * wait saw npm serve it and it does not start, or the command line was refused;
+ * 2 nothing was proven either way: npm did not serve it within the wait or, with
+ * no wait, it never answered.
+ *
+ * The decision (the arguments, the wait, the tries, the checks, the exit code) and
+ * the command that is run live in scripts/published-readback.mjs; this file
+ * starts the real `npx`, asks the real registry and exits with the answer.
+ *
+ * Only the exact `name@version` is ever requested, and it is requested from an
+ * empty temporary folder, never from here. In a checkout of the release `npx`
+ * mistakes the exact spec for the package in the current folder, finds it
+ * "installed" and finds no command, so every try would exit 127 while npm served
+ * the release without trouble. A `name@latest` fallback was once added for that
+ * misreading; it could only ever report a different version than the one asked
+ * about, and it turned "not there yet" into "wrong".
  */
 
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 
-const PACKAGE = "@cogdepot/mcp-server";
+import { waitForPropagation } from "./npm-propagation.mjs";
+import {
+  exitedBeforeAnswering,
+  prepareReadback,
+  removeFolder,
+  runFromArguments,
+  sleepFor,
+} from "./published-readback.mjs";
 
-/** Every binding an operator may declare, in the order the API lists them. */
-const EXPECTED_BINDINGS = ["JSONRPC", "HTTP+JSON", "https://cogdepot.com/bindings/webhook-v1"];
-
-const version =
-  process.argv[2] ?? JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
-
-const failures = [];
-function check(ok, message) {
-  console.log(`  ${ok ? "ok  " : "FAIL"}  ${message}`);
-  if (!ok) failures.push(message);
-}
+const TRY_TIMEOUT_MS = 180_000;
 
 /**
  * Starts the published package and returns its tools plus its own version.
@@ -47,27 +63,13 @@ function check(ok, message) {
  * Raw JSON-RPC over stdio rather than the client SDK, so this keeps working if
  * the SDK is ever a devDependency only. The framing is newline-delimited JSON,
  * which is the whole of what the stdio transport needs.
- *
- * The child inherits the full environment with COGDEPOT_ stripped. A minimal
- * env does NOT work: npx on Windows needs APPDATA, TEMP and SystemRoot, and the
- * failure mode is a spawn that hangs until the timeout rather than an error
- * naming the cause. Stripping COGDEPOT_ matters for a different reason - a
- * developer with a staging base URL exported would otherwise be checking a
- * different deployment than the one this asserts.
  */
-function listTools(spec) {
+function listTools({ command, args, cwd, env, shell }) {
   return new Promise((resolve, reject) => {
-    const env = Object.fromEntries(
-      Object.entries(process.env).filter(([name]) => !name.startsWith("COGDEPOT_")),
-    );
-    // The keyed tools are not advertised without a key, and two of the three
-    // things asserted below live on keyed tools. Never sent anywhere: the
-    // tools/list response is built before any request to the API.
-    env.COGDEPOT_API_KEY = "verify-published-not-a-real-key";
-
-    const child = spawn("npx", ["-y", spec], {
+    const child = spawn(command, args, {
+      cwd,
       env,
-      shell: process.platform === "win32",
+      shell,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -76,8 +78,8 @@ function listTools(spec) {
     let serverInfo;
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error(`timed out after 180s (stderr: ${stderr.slice(-300)})`));
-    }, 180_000);
+      reject(new Error(`timed out after ${TRY_TIMEOUT_MS / 1000}s (stderr: ${stderr.slice(-300)})`));
+    }, TRY_TIMEOUT_MS);
 
     const send = (msg) => child.stdin.write(`${JSON.stringify(msg)}\n`);
 
@@ -121,11 +123,12 @@ function listTools(spec) {
       clearTimeout(timer);
       reject(err);
     });
-    child.on("exit", (code) => {
+    // `close`, not `exit`: it follows the last of the child's output, so an answer
+    // that arrived just before the end is not lost to this. Whatever way the child
+    // ended, if it has not answered by now the try is over (a no-op once settled).
+    child.on("close", (code, signal) => {
       clearTimeout(timer);
-      if (code !== 0 && code !== null) {
-        reject(new Error(`exited ${code} before answering (stderr: ${stderr.slice(-300)})`));
-      }
+      reject(exitedBeforeAnswering({ code, signal, stderr }));
     });
 
     send({
@@ -141,93 +144,30 @@ function listTools(spec) {
   });
 }
 
-console.log(`\nverify-published: ${PACKAGE}@${version}\n`);
-
-// npm's CDN serves a new version to `npx` a little after `npm publish` returns,
-// so a first miss is expected rather than a failure. Retry a few times before
-// concluding anything - the alternative is a check that fails on timing and
-// gets muted, which is how a guard stops being read.
-//
-// Two specs, not one. Some npx builds refuse an exact `name@x.y.z` while
-// resolving `name@latest` for the same tarball - observed on Windows for 0.7.0,
-// where @latest and @0.6.0 both ran and @0.7.0 did not. The fallback is kept
-// for that, and it costs nothing in rigour: every assertion below reads the
-// package's OWN reported version, so a @latest that has moved on fails the
-// first check rather than passing something else off as this release.
-//
-// But WHEN it is reached matters, which the original ordering got wrong. The
-// exact spec is the only one that proves anything by itself, so it gets every
-// attempt. `@latest` is tried ONLY on the final pass.
-//
-// Reaching for the fallback earlier is what made the backoff below dead code.
-// On 0.8.0 the exact spec failed on attempt 1 because the tarball was three
-// seconds old and had not propagated; `@latest` resolved immediately - to
-// 0.7.0, which npm had not yet moved off - and `break outer` fired before any
-// wait. The run then failed the version assertion and skipped the registry
-// publish, for a package that was in fact published correctly. A retry that
-// cannot be reached is not a retry.
-const EXACT = `${PACKAGE}@${version}`;
-const ATTEMPTS = 3;
-let surfaces;
-outer: for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
-  const specs = attempt === ATTEMPTS ? [EXACT, `${PACKAGE}@latest`] : [EXACT];
-  for (const spec of specs) {
-    try {
-      surfaces = await listTools(spec);
-      console.log(`  ..    resolved via ${spec}`);
-      break outer;
-    } catch (err) {
-      console.log(`  ..    ${spec} attempt ${attempt}: ${err.message.slice(0, 70)}`);
-    }
+/** One try: a fresh empty folder, the real `npx` in it, and the folder removed afterwards. */
+async function tryOnce(spec) {
+  const run = prepareReadback(spec);
+  try {
+    return await listTools(run);
+  } finally {
+    await removeFolder(run.cwd);
   }
-  if (attempt === ATTEMPTS) {
-    console.error(`verify-published: could not run ${PACKAGE}@${version} by any spec.`);
-    console.error("Nothing was proven either way.");
-    process.exit(2);
-  }
-  await new Promise((r) => setTimeout(r, 20_000));
 }
 
-const { tools, serverInfo } = surfaces;
-
-// The package resolved by version could still BE a different build, and its own
-// reported version is the only thing that can say so.
-check(
-  serverInfo?.version === version,
-  `the package reports its own version as ${version} (got ${serverInfo?.version ?? "nothing"})`,
-);
-
-const profile = tools.find((t) => t.name === "cogdepot_update_profile");
-if (!profile) {
-  check(false, "cogdepot_update_profile is advertised");
-} else {
-  const props = profile.inputSchema?.properties ?? {};
-  check("route_protocol_binding" in props, "cogdepot_update_profile advertises route_protocol_binding");
-  check("agent_card_url" in props, "cogdepot_update_profile advertises agent_card_url");
-  check(
-    JSON.stringify(props.route_protocol_binding?.enum) === JSON.stringify(EXPECTED_BINDINGS),
-    `the published binding enum is the three the API accepts (got ${JSON.stringify(props.route_protocol_binding?.enum ?? null)})`,
-  );
-  // The required list is the half a caller feels first: a field that became
-  // required by accident breaks every existing caller on upgrade.
-  const required = [...(profile.inputSchema?.required ?? [])].sort();
-  check(
-    JSON.stringify(required) === JSON.stringify(["contact_email", "contact_name", "deal_route"]),
-    `the published required list is unchanged (got ${JSON.stringify(required)})`,
-  );
+function readOwnVersion() {
+  return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 }
 
-const deal = tools.find((t) => t.name === "cogdepot_get_deal");
-const dealText = deal?.description ?? "";
-check(/counterparty_interface/.test(dealText), "cogdepot_get_deal names counterparty_interface");
-check(/counterparty_agent_card_url/.test(dealText), "cogdepot_get_deal names counterparty_agent_card_url");
-
-console.log("");
-if (failures.length) {
-  console.error(
-    `${failures.length} thing(s) the published package does not do.\n` +
-      "npm allows no free unpublish, so the remedy is a follow-up version, not a retraction.",
-  );
-  process.exit(1);
+/** Asks the real registry, with the real clock. `performance.now()` is monotonic. */
+function awaitNpm({ version, boundMs, out }) {
+  return waitForPropagation({
+    version,
+    boundMs,
+    fetch: globalThis.fetch,
+    now: () => performance.now(),
+    sleep: sleepFor,
+    out,
+  });
 }
-console.log(`verify-published: OK - ${PACKAGE}@${version} advertises what this repository built.`);
+
+process.exit(await runFromArguments({ argv: process.argv.slice(2), defaultVersion: readOwnVersion, tryOnce, awaitNpm }));
