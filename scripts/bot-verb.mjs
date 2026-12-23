@@ -12,7 +12,7 @@
 
 import { EXIT_FAILED, EXIT_UNCHECKED } from "./bot-git.mjs";
 import { GitHubError, SHA_PATTERN, assertSha, createGitHub, decodeFile, isUsableToken } from "./bot-github.mjs";
-import { BotTokenError, mintInstallationToken } from "./bot-token.mjs";
+import { BotTokenError, mintInstallationToken, releaseToken } from "./bot-token.mjs";
 import { findVersionSection, releaseOrderHeading } from "./changelog.mjs";
 
 /** MAJOR.MINOR.PATCH, with no leading zeros and nothing after it. */
@@ -195,6 +195,11 @@ export function releaseOrderState(section, releaseOrderDone) {
  * needs, makes the client and calls `run(github, parsed)`, which resolves an exit
  * code. What `run` throws becomes an exit code and a message here; `name` is what
  * the message for an unexpected error says stopped ("the release", say).
+ *
+ * Once the token is minted it is revoked on the way out, whatever the verb did: it
+ * finished, refused, failed or threw. A token that GitHub would keep valid for an hour
+ * is not left lying about by a command that took a minute. A revoke that fails is
+ * reported after the verb's own message and changes neither it nor the exit code.
  */
 export async function runVerb({
   args,
@@ -220,12 +225,12 @@ export async function runVerb({
     fail(`bot: ${error instanceof BotTokenError ? error.message : "could not get a token"}`);
     return EXIT_FAILED;
   }
-  if (!isUsableToken(minted?.token)) {
-    fail("bot: refusing to start without a usable token.");
-    return EXIT_FAILED;
-  }
 
   try {
+    if (!isUsableToken(minted?.token)) {
+      fail("bot: refusing to start without a usable token.");
+      return EXIT_FAILED;
+    }
     const github = createGitHub({ token: minted.token, fetch, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
     return await run(github, parsed);
   } catch (error) {
@@ -239,5 +244,7 @@ export async function runVerb({
     }
     fail(`bot: ${name} stopped on an unexpected error.`);
     return EXIT_FAILED;
+  } finally {
+    await releaseToken(minted, fail);
   }
 }

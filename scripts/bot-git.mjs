@@ -30,14 +30,32 @@
  * push) and in no other, and never in an argument. What git prints is shown only
  * after the token, and the Basic credential made from it, are replaced.
  *
- * This narrows where git can get a credential. It is not a sandbox for the
- * machine: the process still runs as the person who started it.
+ * Which git runs is settled once, here, before any of it. On Windows a program
+ * started by its bare name is looked for in the working directory first, so a
+ * `git.exe` left in this repository (the working directory of every call) would be
+ * run with the token in its environment. `resolveGit` finds git on PATH instead,
+ * from folders that are full paths and are neither this repository, nor anything in
+ * it, nor the folder the tool was started from, nor any `node_modules/.bin` (`npm run`
+ * puts the one of every folder from here up to the root on PATH, and a dependency can
+ * put a bin in any of them). Relative and empty entries are
+ * never looked in, and only `git.exe` counts on Windows, because a `.cmd` cannot be
+ * started without a shell. The file it finds is what every call runs, by its full
+ * path, and git itself is given the same cleaned PATH to find its own helpers with
+ * (the credential helper above runs through `sh`). When there is no such git the
+ * tool stops and says so.
+ *
+ * The only other program the release tool starts is Windows PowerShell, to decrypt
+ * the App key, and `bot-token.mjs` starts it by its full path under SystemRoot. It
+ * starts no gh, npm or node.
+ *
+ * This narrows where git can get a credential and which git gets it. It is not a
+ * sandbox for the machine: the process still runs as the person who started it.
  */
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The only address a fetch or a push may use. */
@@ -131,18 +149,146 @@ export function guardedConfigArguments({ hooksPath }) {
  * git's environment: the caller's, without anything that could name another
  * identity or another home, plus our own few variables, plus the token when the
  * call needs it.
+ *
+ * `searchPath`, when given, replaces PATH (under whatever case the caller spelled
+ * it): the folders `resolveGit` kept, so that what git starts by name, `sh` for the
+ * credential helper, is not looked for in a relative or an empty entry either.
+ * `NoDefaultCurrentDirectoryInExePath` is the setting Windows reads to keep the
+ * working directory out of the first place it searches for a program started by a
+ * bare name. It is set as one more layer for what git starts itself; it is shown to
+ * work for programs started through cmd.exe, and it was not shown for git's own lookup
+ * of `sh`, so the cleaned PATH is what is relied on. It does nothing elsewhere.
  */
-export function guardedEnvironment(inherited, { home, gitconfig, token }) {
+export function guardedEnvironment(inherited, { home, gitconfig, token, searchPath }) {
   const env = {};
   for (const [name, value] of Object.entries(inherited)) {
     if (value !== undefined && !isDropped(name)) env[name] = value;
+  }
+  if (searchPath !== undefined) {
+    for (const name of Object.keys(env)) {
+      if (name.toUpperCase() === "PATH") delete env[name];
+    }
+    env.PATH = searchPath;
   }
   env.HOME = home;
   env.USERPROFILE = home;
   env.GIT_CONFIG_GLOBAL = slashes(gitconfig);
   env.GIT_TERMINAL_PROMPT = "0";
+  env.NoDefaultCurrentDirectoryInExePath = "1";
   if (token !== undefined) env[TOKEN_VARIABLE] = token;
   return env;
+}
+
+/**
+ * Raised when git cannot be found where it may be looked for. The message is the
+ * whole refusal, safe to print as it is.
+ */
+export class BotGitError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "BotGitError";
+  }
+}
+
+const WINDOWS_FULL_PATH = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
+
+/** Whether the path names one place whatever the working directory is: a drive and a root, or a share; on POSIX, a root. */
+function isFullPath(path, platform) {
+  return platform === "win32" ? WINDOWS_FULL_PATH.test(path) : typeof path === "string" && path.startsWith("/");
+}
+
+function environmentValue(environment, name, platform) {
+  if (platform !== "win32") return environment[name];
+  const key = Object.keys(environment).find((candidate) => candidate.toUpperCase() === name);
+  return key === undefined ? undefined : environment[key];
+}
+
+/** A real path, or the path as given when it cannot be resolved (a folder PATH names that does not exist). */
+function realOrSame(path, realpath) {
+  try {
+    return realpath(path);
+  } catch {
+    return path;
+  }
+}
+
+/** Whether `child` is `parent` or in it. Windows paths are compared without regard to case, which `win32.relative` does. */
+function isInside(child, parent, api) {
+  const relation = api.relative(parent, child);
+  if (relation === "") return true;
+  return relation !== ".." && !relation.startsWith(`..${api.sep}`) && !api.isAbsolute(relation);
+}
+
+/** Whether the folder is a `node_modules/.bin`, wherever it is: the folders `npm run` adds to PATH, which a dependency can write to. */
+function isNpmBinFolder(folder, api, platform) {
+  const same = (name, wanted) => (platform === "win32" ? name.toLowerCase() === wanted : name === wanted);
+  return same(api.basename(folder), ".bin") && same(api.basename(api.dirname(folder)), "node_modules");
+}
+
+/** Whether the file is one this tool may start: a regular file and, off Windows, one that can be executed. */
+function isStartable(file, platform) {
+  try {
+    if (!statSync(file).isFile()) return false;
+    if (platform !== "win32") accessSync(file, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Finds git on PATH, and the cleaned PATH to run it with. Resolves
+ * `{ file, searchPath }`, or throws a `BotGitError`.
+ *
+ * A PATH entry is looked in only when it is a full path (not empty, not `.`, not
+ * relative, not a drive-relative `C:tools`), is not the working directory, is not
+ * the repository or in it, and is not a `node_modules/.bin`, by its own name and by
+ * where it really points (a junction or a link into the repository does not get round
+ * it). Surrounding quotes, which
+ * Windows allows in PATH, are removed first. On Windows the file is `git.exe` and on
+ * the rest `git`, and the real path of the file found must be outside the repository too.
+ *
+ * Everything that touches the machine is an argument, so a test runs the Windows
+ * rules on Linux and the Linux rules on Windows.
+ */
+export function resolveGit({
+  environment = process.env,
+  platform = process.platform,
+  cwd = process.cwd(),
+  repoRoot = REPOSITORY_ROOT,
+  isStartableFile = (file) => isStartable(file, platform),
+  realpath = realpathSync.native,
+} = {}) {
+  const api = platform === "win32" ? win32 : posix;
+  const name = platform === "win32" ? "git.exe" : "git";
+  const raw = environmentValue(environment, "PATH", platform);
+  const realRepository = realOrSame(repoRoot, realpath);
+  const realCwd = realOrSame(cwd, realpath);
+  const refusedPlace = (path) =>
+    isInside(path, repoRoot, api) || isInside(path, realRepository, api) || api.relative(cwd, path) === "" || api.relative(realCwd, path) === "";
+
+  const folders = [];
+  for (const piece of typeof raw === "string" ? raw.split(api.delimiter) : []) {
+    let entry = piece.trim();
+    if (entry.length >= 2 && entry.startsWith('"') && entry.endsWith('"')) entry = entry.slice(1, -1).trim();
+    if (entry === "" || !isFullPath(entry, platform)) continue;
+    const folder = api.resolve(entry);
+    const real = realOrSame(folder, realpath);
+    if (refusedPlace(folder) || refusedPlace(real)) continue;
+    if (isNpmBinFolder(folder, api, platform) || isNpmBinFolder(real, api, platform)) continue;
+    if (!folders.includes(folder)) folders.push(folder);
+  }
+
+  for (const folder of folders) {
+    const file = api.join(folder, name);
+    if (isStartableFile(file) && !refusedPlace(realOrSame(file, realpath))) {
+      return { file, searchPath: folders.join(api.delimiter) };
+    }
+  }
+  throw new BotGitError(
+    "git was not found, so nothing was run. It is looked for only in the folders of PATH that are full paths outside this repository and are not the folder this was started from, as " +
+      `${name}; a ${name} in the repository, or in a relative or an empty PATH entry, is never run. Put the folder of the real git on PATH.`,
+  );
 }
 
 /** The forms the token can take in what git prints: itself and the Basic credential made from it. */
@@ -164,9 +310,16 @@ export function redact(text, token) {
   return result;
 }
 
-/** Runs git with an argument array and no shell. */
-export function spawnGit(args, { env, cwd, timeoutMs }) {
-  const result = spawnSync("git", args, {
+/**
+ * Runs the git at `file` with an argument array and no shell. `file` must be the full
+ * path `resolveGit` found: a bare name would be looked for in `cwd` first on Windows,
+ * so anything that is not a full path is not run, and is reported as git not run.
+ */
+export function spawnGit(args, { env, cwd, timeoutMs, file }) {
+  if (typeof file !== "string" || !isFullPath(file, process.platform)) {
+    return { status: null, stdout: "", stderr: "", timedOut: false, notRun: true };
+  }
+  const result = spawnSync(file, args, {
     env,
     cwd,
     encoding: "utf8",
@@ -213,19 +366,29 @@ export function removeHome(home) {
  *          call's environment, and removed from what comes back
  *   plain  without the `-c` options, to read the configuration as the files hold
  *          it (the options would show up in it)
+ *
+ * Which git runs is found here, once, by `resolve`, before the home is made, and
+ * throws a `BotGitError` when there is none. A `runner` of a test is its own git:
+ * nothing is resolved for it, and it is handed no file.
  */
 export function openGit({
-  runner = spawnGit,
+  runner,
   environment = process.env,
   repoRoot = REPOSITORY_ROOT,
-  home = makeHome(),
+  home,
   remove = removeHome,
+  resolve = resolveGit,
 } = {}) {
+  let file;
+  let searchPath;
+  if (runner === undefined) ({ file, searchPath } = resolve({ environment, repoRoot }));
+  const run = runner ?? spawnGit;
+  const folder = home ?? makeHome();
   return {
     run(args, { token, plain = false, timeoutMs = LOCAL_TIMEOUT_MS } = {}) {
-      const argv = plain ? [...args] : [...guardedConfigArguments({ hooksPath: home.hooks }), ...args];
-      const env = guardedEnvironment(environment, { home: home.directory, gitconfig: home.gitconfig, token });
-      const raw = runner(argv, { env, cwd: repoRoot, timeoutMs });
+      const argv = plain ? [...args] : [...guardedConfigArguments({ hooksPath: folder.hooks }), ...args];
+      const env = guardedEnvironment(environment, { home: folder.directory, gitconfig: folder.gitconfig, token, searchPath });
+      const raw = run(argv, { env, cwd: repoRoot, timeoutMs, file });
       return {
         status: raw.status ?? null,
         stdout: redact(raw.stdout ?? "", token),
@@ -235,7 +398,7 @@ export function openGit({
       };
     },
     close() {
-      remove(home);
+      remove(folder);
     },
   };
 }

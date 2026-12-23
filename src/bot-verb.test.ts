@@ -5,6 +5,8 @@ import { describe, expect, it, vi } from "vitest";
 // @ts-expect-error - a .mjs script outside rootDir, with no types. Tests are
 // excluded from tsconfig, so this import is resolved by vitest and never by tsc.
 import * as botVerb from "../scripts/bot-verb.mjs";
+// @ts-expect-error - see above.
+import { GitHubError } from "../scripts/bot-github.mjs";
 
 /**
  * What the verbs that act on GitHub through its API share. The verbs' own tests drive
@@ -344,5 +346,122 @@ describe("which of two runs is newest", () => {
 
     expect(order(unreadable, readable)).toEqual(["readable", "unreadable"]);
     expect(Number.isNaN(newestRunFirst(unreadable, { ...unreadable, run_number: 2 }))).toBe(false);
+  });
+});
+
+describe("the token of a verb, once it is minted", () => {
+  const sleepless = { fetch: vi.fn(), name: "the test verb" };
+
+  function arrange(options: { token?: unknown; revokeResult?: unknown; revokeThrows?: boolean; expiresAt?: string } = {}) {
+    const token = options.token === undefined ? randomBytes(12).toString("hex") : options.token;
+    const events: string[] = [];
+    const err: string[] = [];
+    const revoke = vi.fn(async () => {
+      events.push("revoke");
+      if (options.revokeThrows) throw new Error("revoke blew up");
+      return options.revokeResult ?? { revoked: true };
+    });
+    const mint = vi.fn(async () => ({ token, expiresAt: options.expiresAt, revoke }));
+    const fail = (line: string) => {
+      events.push("fail");
+      err.push(line);
+    };
+    const start = (run: (github: unknown, parsed: unknown) => Promise<number>) =>
+      runVerb({ args: [], parse: () => ({ ok: true }), permissions: { contents: "read" }, mint, fail, run: async (github: unknown, parsed: unknown) => {
+        events.push("run");
+        return run(github, parsed);
+      }, ...sleepless });
+    return { token, events, err, revoke, mint, start };
+  }
+
+  it("is revoked once the verb has finished, and the exit code is the verb's", async () => {
+    const world = arrange();
+
+    const code = await world.start(async () => 0);
+
+    expect(code).toBe(0);
+    expect(world.revoke).toHaveBeenCalledTimes(1);
+    expect(world.events).toEqual(["run", "revoke"]);
+    expect(world.err).toEqual([]);
+  });
+
+  it.each([
+    ["a refusal of its own", () => { throw new Stop(2, "a bound passed"); }, 2, "bot: a bound passed"],
+    ["a failure talking to GitHub", () => { throw new GitHubError("reading the run failed: HTTP 500"); }, 1, "bot: reading the run failed: HTTP 500."],
+    ["an unexpected error", () => { throw new TypeError("boom"); }, 1, "bot: the test verb stopped on an unexpected error."],
+  ])("is revoked after %s, which is still what is reported, first", async (_name, thrower, code, line) => {
+    const world = arrange();
+
+    const result = await world.start(async () => thrower());
+
+    expect(result).toBe(code);
+    expect(world.err).toEqual([line]);
+    expect(world.revoke).toHaveBeenCalledTimes(1);
+    expect(world.events).toEqual(["run", "fail", "revoke"]);
+  });
+
+  it.each([
+    ["an empty token", ""],
+    ["a token with a line break", "abc\ndef"],
+  ])("is revoked when it is refused as unusable: %s, and the verb never runs", async (_name, token) => {
+    const world = arrange({ token });
+
+    const code = await world.start(async () => 0);
+
+    expect(code).toBe(1);
+    expect(world.err).toEqual(["bot: refusing to start without a usable token."]);
+    expect(world.events).toEqual(["fail", "revoke"]);
+  });
+
+  it("is not asked for, or revoked, when the command line is refused first", async () => {
+    const world = arrange();
+
+    const code = await runVerb({ args: [], parse: () => ({ ok: false, message: "no" }), permissions: {}, mint: world.mint, fail: () => undefined, run: async () => 0, ...sleepless });
+
+    expect(code).toBe(1);
+    expect(world.mint).not.toHaveBeenCalled();
+    expect(world.revoke).not.toHaveBeenCalled();
+  });
+
+  it("has nothing to revoke when the mint itself refused, and says only that", async () => {
+    const err: string[] = [];
+
+    const code = await runVerb({
+      args: [],
+      parse: () => ({ ok: true }),
+      permissions: {},
+      mint: async () => { throw new Error("no"); },
+      fail: (line: string) => err.push(line),
+      run: async () => 0,
+      ...sleepless,
+    });
+
+    expect(code).toBe(1);
+    expect(err).toEqual(["bot: could not get a token"]);
+  });
+
+  it("is reported when it cannot be revoked, after the verb's own words, without the token, and changes no exit code", async () => {
+    const world = arrange({ revokeResult: { revoked: false, reason: "HTTP 500" }, expiresAt: "2026-12-22T13:00:00Z" });
+
+    const done = await world.start(async () => 0);
+    const stopped = await arrange({ revokeResult: { revoked: false, reason: "timed out" } }).start(async () => { throw new Stop(2, "unknown"); });
+
+    expect(done).toBe(0);
+    expect(world.err).toEqual([
+      "bot: the installation token could not be revoked (HTTP 500), so it stays valid until it expires, at 2026-12-22T13:00:00Z.",
+    ]);
+    expect(world.err.join("\n").includes(String(world.token))).toBe(false);
+    expect(stopped).toBe(2);
+  });
+
+  it("is reported, with nothing of what was thrown, when revoking throws", async () => {
+    const world = arrange({ revokeThrows: true });
+
+    const code = await world.start(async () => 0);
+
+    expect(code).toBe(0);
+    expect(world.err).toHaveLength(1);
+    expect(world.err[0]).toContain("could not be revoked");
+    expect(world.err.join("\n").includes("revoke blew up")).toBe(false);
   });
 });

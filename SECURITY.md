@@ -50,6 +50,11 @@ npm audit signatures
 If a version of this package ever appears without provenance, treat it as
 suspect and report it.
 
+The release tool that tags and promotes the repository (`npm run bot`) revokes the
+short-lived GitHub token it mints as soon as it is done with it, or at once if the
+token is not limited as asked, and runs only a git it has found by full path outside
+the repository and outside any `node_modules/.bin`.
+
 ## Scope
 
 This policy covers the `@cogdepot/mcp-server` package. Vulnerabilities in the

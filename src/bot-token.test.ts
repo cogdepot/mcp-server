@@ -36,9 +36,12 @@ const {
   KEY_FILE_VARIABLE,
   BotTokenError,
   checkPermissions,
+  describeUnrevoked,
   mintInstallationToken,
   parseAppKey,
   readAppKey,
+  releaseToken,
+  revokeInstallationToken,
   signAppJwt,
 } = botToken as {
   API_ORIGIN: string;
@@ -59,7 +62,15 @@ const {
     expiresAt: string | undefined;
     permissions: Record<string, string>;
     repository: string;
+    revoke: () => Promise<{ revoked: boolean; reason?: string }>;
   }>;
+  describeUnrevoked: (reason: unknown, expiresAt: unknown) => string;
+  releaseToken: (minted: unknown, report: (line: string) => void) => Promise<void>;
+  revokeInstallationToken: (options?: {
+    token?: unknown;
+    fetch?: unknown;
+    timeoutMs?: number;
+  }) => Promise<{ revoked: boolean; reason?: string }>;
   parseAppKey: (text: unknown) => KeyObject;
   readAppKey: (options?: {
     platform?: string;
@@ -454,21 +465,32 @@ function grantedAnswer(token: string, overrides: Record<string, unknown> = {}, s
 
 type Reply = Response | Error | (() => Response | Error);
 
-/** A GitHub that answers the two requests from the two replies, and records what it was asked. */
-function github(options: { installation?: Reply; access?: Reply } = {}) {
+const noContent = () => new Response(null, { status: 204 });
+
+/**
+ * A GitHub that answers the requests of a mint from three replies, by what each asks
+ * for (the installation, the token, and the token's revocation), and records every
+ * request it was asked. The revocation is answered 204 unless the test says otherwise.
+ */
+function github(options: { installation?: Reply; access?: Reply; revoke?: Reply } = {}) {
   const calls: Call[] = [];
   const token = newToken();
-  const replies = [options.installation ?? installationAnswer(), options.access ?? grantedAnswer(token)];
+  const replies: Record<string, Reply> = {
+    GET: options.installation ?? installationAnswer(),
+    POST: options.access ?? grantedAnswer(token),
+    DELETE: options.revoke ?? noContent(),
+  };
   const fetchFake = async (url: string, init: RequestInit): Promise<Response> => {
+    const method = init.method ?? "GET";
     calls.push({
       url,
-      method: init.method ?? "GET",
+      method,
       headers: init.headers as Record<string, string>,
       body: init.body as string | undefined,
       redirect: init.redirect,
       signal: init.signal,
     });
-    const reply = replies[calls.length - 1];
+    const reply = replies[method];
     const answer = typeof reply === "function" ? reply() : reply;
     if (answer instanceof Error) throw answer;
     return answer ?? jsonResponse(500, {});
@@ -887,6 +909,335 @@ describe("minting an installation token", () => {
     ];
     expect(leaks(written.join("\n"), secrets)).toBe(false);
     expect(leaks(surfaceOf(error), secrets)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Ending a token that is refused, and one that is no longer needed.
+// ---------------------------------------------------------------------------
+
+describe("a token that GitHub made and the check refuses", () => {
+  const refusals: Array<[string, Record<string, unknown>, string]> = [
+    ["broader permissions", { permissions: { ...ASKED, administration: "write" } }, "permissions differ from those asked for"],
+    ["every repository", { repository_selection: "all" }, "not confirmed as limited to cogdepot/mcp-server"],
+    ["no permissions field", { permissions: undefined }, "did not say which permissions"],
+  ];
+  const deleteCalls = (world: ReturnType<typeof github>) => world.calls.filter((call) => call.method === "DELETE");
+
+  it.each(refusals)("is revoked before the refusal for %s is thrown, with the refused token as the only credential", async (_name, overrides, words) => {
+    const token = newToken();
+    const world = github({ access: grantedAnswer(token, overrides) });
+
+    const error = await failureOf(mint(world));
+
+    expect(error).toBeInstanceOf(BotTokenError);
+    expect(has(error.message, words)).toBe(true);
+    const revoking = deleteCalls(world);
+    expect(revoking).toHaveLength(1);
+    expect(world.calls.at(-1)).toBe(revoking[0]);
+    expect(revoking[0]?.url).toBe(`${API_ORIGIN}/installation/token`);
+    expect(authorizationOf(revoking[0]) === token).toBe(true);
+    expect(revoking[0]?.body).toBeUndefined();
+  });
+
+  it("is revoked with the same headers, no redirect and a timeout, like every other request", async () => {
+    const world = github({ access: grantedAnswer(newToken(), { repository_selection: "all" }) });
+
+    await failureOf(mint(world));
+
+    const call = deleteCalls(world)[0];
+    expect(call?.headers.accept).toBe("application/vnd.github+json");
+    expect(call?.headers["x-github-api-version"]).toBe("2022-11-28");
+    expect(call?.headers["user-agent"]).toBe("release-tool");
+    expect(call?.redirect).toBe("manual");
+    expect(call?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("keeps the refusal's own words, exactly, when the revoke worked", async () => {
+    const world = github({ access: grantedAnswer(newToken(), { repository_selection: "all" }) });
+
+    const error = await failureOf(mint(world));
+
+    expect(error.message).toBe("the token was not confirmed as limited to cogdepot/mcp-server");
+    expect("cause" in error).toBe(false);
+  });
+
+  describe("when the revoke fails too", () => {
+    const marker = newMarker();
+    const refusal = "the token was not confirmed as limited to cogdepot/mcp-server";
+    const expiry = "2026-12-22T13:00:00Z";
+
+    it.each([
+      ["answers 500", () => jsonResponse(500, { message: marker }), "HTTP 500"],
+      ["answers 401", () => jsonResponse(401, { message: marker }), "HTTP 401"],
+      ["answers 200, not the 204 that says it is done", () => jsonResponse(200, { message: marker }), "HTTP 200"],
+      ["answers with a redirect", () => new Response(null, { status: 302, headers: { location: `https://${marker}.example/` } }), "HTTP 302"],
+      ["gets no answer", () => new TypeError(`fetch failed: ${marker}`), "no answer"],
+      ["times out", () => Object.assign(new Error(marker), { name: "TimeoutError" }), "timed out"],
+    ])("and %s, the refusal is still what is thrown, followed by that and by when the token expires", async (_name, revoke, reason) => {
+      const token = newToken();
+      const world = github({ access: grantedAnswer(token, { repository_selection: "all" }), revoke });
+
+      const error = await failureOf(mint(world));
+
+      expect(error).toBeInstanceOf(BotTokenError);
+      expect(
+        error.message ===
+          `${refusal}. The token it refused could not be revoked (${reason}), so it stays valid until it expires, at ${expiry}.`,
+      ).toBe(true);
+      expect(leaks(surfaceOf(error), [token, marker, authorizationOf(world.calls[0])])).toBe(false);
+      expect("cause" in error).toBe(false);
+    });
+
+    it("and says it stays valid for the hour, not until a time it was not told, when the answer gave none", async () => {
+      const world = github({
+        access: grantedAnswer(newToken(), { repository_selection: "all", expires_at: undefined }),
+        revoke: () => jsonResponse(500, {}),
+      });
+
+      const error = await failureOf(mint(world));
+
+      expect(error.message).toBe(
+        `${refusal}. The token it refused could not be revoked (HTTP 500), so it stays valid until it expires, within the hour.`,
+      );
+    });
+
+    it("and never prints an expiry time that does not look like one", async () => {
+      const world = github({
+        access: grantedAnswer(newToken(), { repository_selection: "all", expires_at: marker }),
+        revoke: () => jsonResponse(500, {}),
+      });
+
+      const error = await failureOf(mint(world));
+
+      expect(has(error.message, marker)).toBe(false);
+      expect(has(error.message, "within the hour")).toBe(true);
+    });
+  });
+
+  it("is not revoked when GitHub sent no token to revoke, or the refusal came before one was made", async () => {
+    const noToken = github({ access: jsonResponse(201, { permissions: ASKED }) });
+    await failureOf(mint(noToken));
+    const refusedInstallation = github({ installation: jsonResponse(404, {}) });
+    await failureOf(mint(refusedInstallation));
+    const wrongApp = github({ installation: installationAnswer({ id: INSTALLATION_ID, app_id: APP_ID + 1 }) });
+    await failureOf(mint(wrongApp));
+
+    for (const world of [noToken, refusedInstallation, wrongApp]) expect(deleteCalls(world)).toEqual([]);
+  });
+
+  it("is not revoked when the check lets it through, which is then the caller's to end", async () => {
+    const world = github();
+
+    await mint(world);
+
+    expect(deleteCalls(world)).toEqual([]);
+  });
+});
+
+describe("the revoke a mint hands back", () => {
+  it("ends that one token, once, however often it is called, and says so", async () => {
+    const world = github();
+    const minted = await mint(world);
+
+    const first = await minted.revoke();
+    const second = await minted.revoke();
+
+    expect(first).toEqual({ revoked: true });
+    expect(second).toEqual({ revoked: true });
+    const revoking = world.calls.filter((call) => call.method === "DELETE");
+    expect(revoking).toHaveLength(1);
+    expect(authorizationOf(revoking[0]) === minted.token).toBe(true);
+  });
+
+  it("says why it could not, without the token or anything GitHub said", async () => {
+    const marker = newMarker();
+    const world = github({ revoke: () => jsonResponse(403, { message: marker }) });
+    const minted = await mint(world);
+
+    const result = await minted.revoke();
+
+    expect(result).toEqual({ revoked: false, reason: "HTTP 403" });
+    expect(leaks(JSON.stringify(result), [marker, minted.token])).toBe(false);
+  });
+
+  it("is not part of what is printed of the minted token", async () => {
+    const minted = await mint(github());
+
+    expect(JSON.stringify(minted)).not.toContain("revoke");
+  });
+});
+
+describe("revoking an installation token", () => {
+  const ask = (reply: Reply, token: unknown = newToken(), extra: Record<string, unknown> = {}) => {
+    const world = github({ revoke: reply });
+    return { world, run: () => revokeInstallationToken({ token, fetch: world.fetch, ...extra }) };
+  };
+
+  it("is done only by a 204, and by no other status", async () => {
+    for (const status of [200, 201, 202, 205, 301, 302, 400, 401, 403, 404, 422, 500, 503]) {
+      const { run } = ask(() => new Response(null, { status }));
+
+      expect(await run(), String(status)).toEqual({ revoked: false, reason: `HTTP ${status}` });
+    }
+    expect(await ask(noContent).run()).toEqual({ revoked: true });
+  });
+
+  it("asks GitHub with DELETE, to the installation token's own address, with that token and no body", async () => {
+    const token = newToken();
+    const { world, run } = ask(noContent, token);
+
+    await run();
+
+    expect(world.calls).toHaveLength(1);
+    expect(world.calls[0]?.method).toBe("DELETE");
+    expect(world.calls[0]?.url).toBe(`${API_ORIGIN}/installation/token`);
+    expect(authorizationOf(world.calls[0]) === token).toBe(true);
+    expect(world.calls[0]?.body).toBeUndefined();
+  });
+
+  it("never throws: a network error, a timeout, no fetch and no token each come back as a reason", async () => {
+    expect(await ask(new TypeError("fetch failed")).run()).toEqual({ revoked: false, reason: "no answer" });
+    expect(await ask(Object.assign(new Error("x"), { name: "AbortError" })).run()).toEqual({ revoked: false, reason: "timed out" });
+    expect(await revokeInstallationToken({ token: newToken(), fetch: null })).toEqual({
+      revoked: false,
+      reason: "there was no fetch to ask GitHub with",
+    });
+    for (const token of [undefined, null, "", "   ", 12345]) {
+      expect(await revokeInstallationToken({ token, fetch: vi.fn() })).toEqual({ revoked: false, reason: "there was no token to revoke" });
+    }
+    expect(await revokeInstallationToken()).toEqual({ revoked: false, reason: "there was no token to revoke" });
+  });
+
+  it("does not let a token that cannot be sent as a header carry itself out in what it says", async () => {
+    const token = `${newToken()}\n${newToken()}`;
+    const fetchFake = async (_url: string, init: RequestInit): Promise<Response> => {
+      // What a real fetch does with a header value holding a line break.
+      throw new TypeError(`Headers.append: ${JSON.stringify((init.headers as Record<string, string>).authorization)} is an invalid header value`);
+    };
+
+    const result = await revokeInstallationToken({ token, fetch: fetchFake });
+
+    expect(result).toEqual({ revoked: false, reason: "no answer" });
+    expect(leaks(JSON.stringify(result), [token, ...token.split("\n")])).toBe(false);
+  });
+
+  it("gives up after the timeout it was given", async () => {
+    const hanging = (_url: string, init: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        (init.signal as AbortSignal).addEventListener("abort", () => reject((init.signal as AbortSignal).reason));
+      });
+
+    const result = await revokeInstallationToken({ token: newToken(), fetch: hanging, timeoutMs: 20 });
+
+    expect(result).toEqual({ revoked: false, reason: "timed out" });
+  });
+});
+
+describe("what is said of a token that could not be revoked", () => {
+  it("is a fixed shape: why, and until when", () => {
+    expect(describeUnrevoked("HTTP 500", "2026-12-22T13:00:00Z")).toBe(
+      "could not be revoked (HTTP 500), so it stays valid until it expires, at 2026-12-22T13:00:00Z",
+    );
+    expect(describeUnrevoked("timed out", undefined)).toBe(
+      "could not be revoked (timed out), so it stays valid until it expires, within the hour",
+    );
+  });
+
+  it("repeats a reason only if it is a few plain words, and a time only if it looks like one", () => {
+    const marker = newMarker();
+    for (const reason of [undefined, null, 5, "", marker.repeat(10), `HTTP 500\n${marker}`, `<${marker}>`]) {
+      expect(has(describeUnrevoked(reason, undefined), "no reason was given")).toBe(true);
+    }
+    for (const expiresAt of [undefined, null, 5, "", marker, `2026-12-22T13:00:00Z\n${marker}`]) {
+      const said = describeUnrevoked("HTTP 500", expiresAt);
+      expect(has(said, "within the hour")).toBe(true);
+      expect(has(said, marker)).toBe(false);
+    }
+  });
+});
+
+describe("releasing a token when a command is done with it", () => {
+  it("revokes it and says nothing when that worked", async () => {
+    const report = vi.fn();
+    const revoke = vi.fn(async () => ({ revoked: true }));
+
+    await releaseToken({ token: newToken(), revoke }, report);
+
+    expect(revoke).toHaveBeenCalledTimes(1);
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it("says, in one line with no token, that it could not, and when the token expires", async () => {
+    const token = newToken();
+    const report = vi.fn();
+
+    await releaseToken({ token, expiresAt: "2026-12-22T13:00:00Z", revoke: async () => ({ revoked: false, reason: "HTTP 500" }) }, report);
+
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledWith(
+      "bot: the installation token could not be revoked (HTTP 500), so it stays valid until it expires, at 2026-12-22T13:00:00Z.",
+    );
+    expect(leaks(String(report.mock.calls[0]?.[0]), [token])).toBe(false);
+  });
+
+  it("says so when the revoke throws, and never what it threw", async () => {
+    const marker = newMarker();
+    const report = vi.fn();
+
+    await releaseToken({ token: newToken(), revoke: async () => { throw new Error(marker); } }, report);
+
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(leaks(String(report.mock.calls[0]?.[0]), [marker])).toBe(false);
+    expect(has(String(report.mock.calls[0]?.[0]), "could not be revoked")).toBe(true);
+  });
+
+  it("does nothing for a token with no revoke, which is a test's, or for no token at all", async () => {
+    const report = vi.fn();
+
+    await releaseToken({ token: newToken() }, report);
+    await releaseToken(undefined, report);
+    await releaseToken(null, report);
+
+    expect(report).not.toHaveBeenCalled();
+  });
+});
+
+describe("nothing a revoke does reaches an output", () => {
+  it("not the token, on success, on a refusal that was revoked, or on one that was not", async () => {
+    const written: string[] = [];
+    for (const name of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, name).mockImplementation((...parts: unknown[]) => {
+        written.push(parts.map(String).join(" "));
+      });
+    }
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {
+      written.push(String(chunk));
+      return true;
+    });
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
+      written.push(String(chunk));
+      return true;
+    });
+
+    const refusedAndRevoked = github({ access: grantedAnswer(newToken(), { repository_selection: "all" }) });
+    const refusedNotRevoked = github({
+      access: grantedAnswer(newToken(), { repository_selection: "all" }),
+      revoke: new TypeError("fetch failed"),
+    });
+    const errors = [await failureOf(mint(refusedAndRevoked)), await failureOf(mint(refusedNotRevoked))];
+    const fine = github();
+    const minted = await mint(fine);
+    await releaseToken(minted, (line) => written.push(line));
+
+    const secrets = [
+      refusedAndRevoked.token,
+      refusedNotRevoked.token,
+      minted.token,
+      authorizationOf(refusedAndRevoked.calls[0]),
+    ];
+    expect(leaks(written.join("\n"), secrets)).toBe(false);
+    for (const error of errors) expect(leaks(surfaceOf(error), secrets)).toBe(false);
   });
 });
 

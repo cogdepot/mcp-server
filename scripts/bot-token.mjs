@@ -23,6 +23,14 @@
  * the token: an error here names the step that failed and the HTTP status, and
  * nothing else that came back.
  *
+ * A token lives an hour whether or not anyone still needs it, so what is minted
+ * here can be revoked: the result carries a `revoke()` that asks GitHub to end that
+ * one token (DELETE /installation/token, with the token itself). A token whose
+ * permissions are not what was asked for is revoked before the refusal is thrown,
+ * and `releaseToken` is what a command calls when it is done with a token, however
+ * it ended. A revoke that fails never replaces what happened before it: it is
+ * reported beside it, without the token, and with the time the token expires.
+ *
  * Nothing here runs by itself. Importing it does nothing, and it has no command.
  */
 
@@ -232,10 +240,10 @@ export function checkPermissions(permissions) {
   return checked;
 }
 
-function githubHeaders(jwt) {
+function githubHeaders(credential) {
   return {
     accept: "application/vnd.github+json",
-    authorization: `Bearer ${jwt}`,
+    authorization: `Bearer ${credential}`,
     "x-github-api-version": "2022-11-28",
     "user-agent": "release-tool",
   };
@@ -312,12 +320,86 @@ function checkGrant(body, asked) {
   return { ...granted };
 }
 
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T[\d:.]{8,12}(?:Z|[+-]\d{2}:\d{2})$/;
+const PLAIN_REASON = /^[A-Za-z0-9 .,()-]{1,60}$/;
+
+/**
+ * Asks GitHub to end an installation token now, with the token itself as the
+ * credential. Resolves `{ revoked: true }` on the 204 GitHub answers with, and
+ * otherwise `{ revoked: false, reason }` where the reason is one of a few fixed
+ * phrases ("HTTP 500", "timed out", "no answer"). It never throws, never follows a
+ * redirect, and never puts the token or anything GitHub said into what it returns:
+ * a revoke that fails must not be able to hide what it was revoking for.
+ */
+export async function revokeInstallationToken({
+  token,
+  fetch: fetchFn = globalThis.fetch,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+} = {}) {
+  if (typeof token !== "string" || token.trim() === "") return { revoked: false, reason: "there was no token to revoke" };
+  if (typeof fetchFn !== "function") return { revoked: false, reason: "there was no fetch to ask GitHub with" };
+  let response;
+  try {
+    response = await fetchFn(`${API_ORIGIN}/installation/token`, {
+      method: "DELETE",
+      headers: githubHeaders(token),
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    return { revoked: false, reason: error?.name === "TimeoutError" || error?.name === "AbortError" ? "timed out" : "no answer" };
+  }
+  try {
+    await response?.body?.cancel();
+  } catch {
+    // The answer is its status; not being able to drop the body changes nothing.
+  }
+  if (response?.status === 204) return { revoked: true };
+  return { revoked: false, reason: Number.isInteger(response?.status) ? `HTTP ${response.status}` : "no answer" };
+}
+
+/**
+ * What to say of a token that could not be revoked, to follow "the token" or "the
+ * installation token": why not, and until when it can still be used. Only text from
+ * this file or one of a few plain characters reaches it, and the time is shown only
+ * if it looks like a time.
+ */
+export function describeUnrevoked(reason, expiresAt) {
+  const why = typeof reason === "string" && PLAIN_REASON.test(reason) ? reason : "no reason was given";
+  const until = typeof expiresAt === "string" && ISO_TIME.test(expiresAt) ? `it expires, at ${expiresAt}` : "it expires, within the hour";
+  return `could not be revoked (${why}), so it stays valid until ${until}`;
+}
+
+/**
+ * What a command calls when it is done with the token `mintInstallationToken` gave
+ * it, however it ended: revokes it, and says through `report` if that did not work.
+ * It changes nothing about how the command ends, and does nothing for a token that
+ * carries no `revoke` (a test's).
+ */
+export async function releaseToken(minted, report) {
+  if (typeof minted?.revoke !== "function") return;
+  let result;
+  try {
+    result = await minted.revoke();
+  } catch {
+    result = { revoked: false, reason: "revoking failed" };
+  }
+  if (result?.revoked === true) return;
+  report(`bot: the installation token ${describeUnrevoked(result?.reason, minted.expiresAt)}.`);
+}
+
 /**
  * Finds the App's installation on this repository and returns an installation
  * token for it, limited to this repository and to `permissions`.
  *
- * Resolves `{ token, expiresAt, permissions, repository }`. The token's length and
- * format are not assumed: only that it is a non-empty string.
+ * Resolves `{ token, expiresAt, permissions, repository, revoke }`. The token's
+ * length and format are not assumed: only that it is a non-empty string. `revoke`
+ * ends that token (see `revokeInstallationToken`) with the same fetch and timeout
+ * that made it, and asks GitHub once however often it is called.
+ *
+ * A token whose answer does not match what was asked for is revoked before the
+ * refusal is thrown. The refusal keeps its own words; if the revoke failed too, they
+ * are followed by that, and by when the token expires.
  *
  * `readKey`, `fetch` and `now` are arguments so a test runs this with a throwaway
  * key and no network.
@@ -382,12 +464,27 @@ export async function mintInstallationToken({
   if (typeof created.token !== "string" || created.token.trim() === "") {
     throw new BotTokenError(`${createStep} failed: the answer carried no token`);
   }
-  const granted = checkGrant(created, asked);
+  const token = created.token;
+  const expiresAt = typeof created.expires_at === "string" ? created.expires_at : undefined;
+  let revoking;
+  const revoke = () => (revoking ??= revokeInstallationToken({ token, fetch: fetchFn, timeoutMs }));
+
+  let granted;
+  try {
+    granted = checkGrant(created, asked);
+  } catch (error) {
+    // The token exists and is refused: it would be valid for an hour, to anyone who
+    // had seen it, so it ends here.
+    const refusal = error instanceof BotTokenError ? error.message : "the token's permissions could not be checked";
+    const revoked = await revoke();
+    throw new BotTokenError(revoked.revoked ? refusal : `${refusal}. The token it refused ${describeUnrevoked(revoked.reason, expiresAt)}.`);
+  }
 
   return {
-    token: created.token,
-    expiresAt: typeof created.expires_at === "string" ? created.expires_at : undefined,
+    token,
+    expiresAt,
     permissions: granted,
     repository: `${REPOSITORY_OWNER}/${REPOSITORY_NAME}`,
+    revoke,
   };
 }

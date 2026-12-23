@@ -967,8 +967,16 @@ the only code that reads that file. It decrypts the file in memory, signs a requ
 valid for a few minutes, and trades that for an installation token limited to this
 one repository and the permissions the caller names. The key and the token are never
 written, logged or passed as an argument, and the reader refuses to run off Windows.
-It is not the only release key: the `release` workflow signs in from the repository
-secret `RELEASE_APP_PRIVATE_KEY`, so a rotation or a revocation has to account for both.
+GitHub keeps an installation token valid for an hour whether or not anyone still needs
+it, so the tool ends it: a token whose permissions are not what was asked for is
+revoked (`DELETE /installation/token`, with that token) before the refusal is
+reported, and every command revokes its token when it finishes, however it ended. A
+revoke that fails is reported on its own line, with when the token expires and never
+the token, and changes neither what the command said nor its exit code. A token that
+GitHub made but never handed over cannot be revoked, and a command stopped from the
+keyboard leaves its token to expire. The encrypted file is not the only place the App's
+private key is kept: the `release` workflow signs in from the repository secret
+`RELEASE_APP_PRIVATE_KEY`, so a rotation or a revocation of the App key has to account for both.
 
 ## Branches
 
@@ -1099,7 +1107,8 @@ request and passing checks, with no bypass actors.
 they live](#keys-and-where-they-live), on the Windows machine the commands run
 from, and an App that holds the permissions the commands ask for: contents, pull
 requests, workflows and actions write, between them. Each command mints a
-short-lived token for this one repository with only what it needs. Step 5 also
+short-lived token for this one repository with only what it needs, and revokes it when it is
+done. Step 5 also
 needs the repository settings under [Deploying the remote
 server](#deploying-the-remote-server), in the order given there: the tag ruleset has
 to cover `production/v*`, then `production` has to admit the `production/v*` tags and
@@ -1123,7 +1132,14 @@ while `production` keeps a reviewer, that job waits for the reviewer's approval.
    this repository over https at both its fetch and its push address, and no http
    `extraHeader` is configured. The commit has to be in your local clone, and keeps
    the authorship it was made with. It prints `pushed <sha>`, or says there is
-   nothing to push when `develop` on GitHub is already that sha.
+   nothing to push when `develop` on GitHub is already that sha. It runs git by a full
+   path that it finds once, on PATH, and only in folders that are full paths outside this
+   repository and are not the folder the command was started from: a `git.exe` in the
+   repository, or in a relative or an empty PATH entry, or in any `node_modules/.bin`
+   (`npm run` puts the one of every parent folder on PATH), is never run, because the token is in the environment of what runs. On Windows only
+   `git.exe` counts. Git is given the same cleaned PATH to find its own helpers with.
+   It stops, saying so, when there is no such git. (The only other program the tool
+   starts is Windows PowerShell, by its full path under SystemRoot, to decrypt the key.)
 3. **`npm run bot -- release <version> <sha>`**, with the same sha. It refuses unless
    the version is MAJOR.MINOR.PATCH, is the one in `package.json` at that sha, has no
    tag, and has no higher version tagged (an older commit is never tagged over a

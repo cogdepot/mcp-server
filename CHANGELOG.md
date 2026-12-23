@@ -66,6 +66,18 @@ or removed.
   machine. A version whose section here has a heading for a required order is held
   until `--release-order-done` is given. The commands are not part of the published
   package.
+  - **The bot's token ends with the command that made it.** GitHub keeps an
+    installation token valid for an hour. A token whose permissions are not what was
+    asked for is now revoked before the refusal is reported, and every command
+    revokes its token when it finishes, whatever happened. A revoke that fails is
+    reported on its own line, with when the token expires and never the token, and
+    changes neither the command's message nor its exit code.
+  - **The bot runs only a git it found by full path.** `push` resolves git once, on
+    PATH, from folders that are full paths outside the repository and not the folder
+    the command was started from, so a `git.exe` in the repository, in any
+    `node_modules/.bin` (npm puts the one of every parent folder on PATH), or behind a
+    relative or an empty PATH entry is never run with the token in its environment. On Windows only `git.exe` counts. It stops, saying
+    so, when there is none. Git is given the same cleaned PATH to find its own helpers with.
 
 ### Added
 

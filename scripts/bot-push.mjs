@@ -18,6 +18,7 @@
  */
 
 import {
+  BotGitError,
   EXIT_DONE,
   EXIT_FAILED,
   EXIT_UNCHECKED,
@@ -25,7 +26,7 @@ import {
   ORIGIN_URL,
   openGit,
 } from "./bot-git.mjs";
-import { BotTokenError, mintInstallationToken } from "./bot-token.mjs";
+import { BotTokenError, mintInstallationToken, releaseToken } from "./bot-token.mjs";
 
 /**
  * What a push needs and nothing more. `workflows` is there because a pushed commit
@@ -75,8 +76,9 @@ export async function runPush({
   let git;
   try {
     git = open(gitOptions);
-  } catch {
-    fail("bot: could not prepare a clean environment to run git in.");
+  } catch (error) {
+    // Which git to run is settled here, and a refusal says so in its own plain words.
+    fail(error instanceof BotGitError ? `bot: ${error.message}` : "bot: could not prepare a clean environment to run git in.");
     return EXIT_FAILED;
   }
   try {
@@ -151,7 +153,16 @@ async function pushWith({ git, sha, mint, out, fail }) {
     fail(`bot: ${error instanceof BotTokenError ? error.message : "could not get a token"}`);
     return EXIT_FAILED;
   }
-  const token = minted?.token;
+  // The token is revoked on the way out, whatever happens to the push (see `releaseToken`).
+  try {
+    return await pushWithToken({ git, sha, token: minted?.token, out, fail });
+  } finally {
+    await releaseToken(minted, fail);
+  }
+}
+
+/** The part of the push that holds the token: the fetch, the comparison and the push itself. */
+async function pushWithToken({ git, sha, token, out, fail }) {
   if (unusableToken(token)) {
     fail("bot: refusing to start without a usable token.");
     return EXIT_FAILED;

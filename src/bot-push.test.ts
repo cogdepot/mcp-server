@@ -35,6 +35,7 @@ const { VERBS, isEntryPoint, main, usageText } = bot as {
   usageText: () => string;
 };
 const {
+  BotGitError,
   EXIT_DONE,
   EXIT_FAILED,
   EXIT_UNCHECKED,
@@ -44,6 +45,7 @@ const {
   guardedConfigArguments,
   openGit,
 } = botGit as {
+  BotGitError: new (message: string) => Error;
   EXIT_DONE: number;
   EXIT_FAILED: number;
   EXIT_UNCHECKED: number;
@@ -969,5 +971,184 @@ describe("telling whether bot.mjs is the script node was started with", () => {
     });
     expect(started.status).toBe(1);
     expect(started.stderr.includes("usage: npm run bot")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Which git, and the token's end.
+// ---------------------------------------------------------------------------
+
+describe("bot push when git cannot be resolved", () => {
+  it("says so in the resolver's own plain words, runs nothing and asks for no token", async () => {
+    const mint = vi.fn();
+    const err: string[] = [];
+
+    const code = await runPush({
+      args: [newSha()],
+      mint,
+      open: () => {
+        throw new BotGitError("git was not found, so nothing was run. It is looked for only in a few places.");
+      },
+      out: () => undefined,
+      fail: (line: string) => err.push(line),
+    });
+
+    expect(code).toBe(EXIT_FAILED);
+    expect(err).toEqual(["bot: git was not found, so nothing was run. It is looked for only in a few places."]);
+    expect(mint).not.toHaveBeenCalled();
+  });
+
+  it("keeps the old generic words for any other failure to open git, and never prints what it threw", async () => {
+    const marker = randomBytes(8).toString("hex");
+    const err: string[] = [];
+
+    const code = await runPush({
+      args: [newSha()],
+      mint: vi.fn(),
+      open: () => {
+        throw new Error(marker);
+      },
+      out: () => undefined,
+      fail: (line: string) => err.push(line),
+    });
+
+    expect(code).toBe(EXIT_FAILED);
+    expect(err).toEqual(["bot: could not prepare a clean environment to run git in."]);
+  });
+
+  it("refuses with the real resolver when PATH holds nothing but a dot, an empty entry and the repository", async () => {
+    const folder = mkdtempSync(join(tmpdir(), "bot-push-nogit-"));
+    repositories.push(folder);
+    const err: string[] = [];
+    const mint = vi.fn();
+
+    const code = await runPush({
+      args: [newSha()],
+      mint,
+      gitOptions: { repoRoot: folder, environment: { PATH: ["", ".", folder].join(process.platform === "win32" ? ";" : ":") } },
+      out: () => undefined,
+      fail: (line: string) => err.push(line),
+    });
+
+    expect(code).toBe(EXIT_FAILED);
+    expect(err.join("\n")).toContain("git was not found, so nothing was run");
+    expect(mint).not.toHaveBeenCalled();
+  });
+});
+
+describe("bot push and the end of its token", () => {
+  /** A mint whose token can be revoked, recording when, and how many git calls had been made by then. */
+  function revocable(options: { result?: unknown; throws?: boolean; token?: unknown; expiresAt?: string } = {}) {
+    const token = options.token === undefined ? newToken() : options.token;
+    const when: number[] = [];
+    const calls: { current: Call[] } = { current: [] };
+    const revoke = vi.fn(async () => {
+      when.push(calls.current.length);
+      if (options.throws) throw new Error("revoke blew up");
+      return options.result ?? { revoked: true };
+    });
+    const mint = vi.fn(async () => ({ token, expiresAt: options.expiresAt, revoke }));
+    return { token, revoke, mint, when, calls };
+  }
+
+  async function pushWith(world: World, token: ReturnType<typeof revocable>) {
+    const sha = newSha();
+    const git = fakeGit(sha, world);
+    token.calls.current = git.calls;
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runPush({
+      args: [sha],
+      mint: token.mint,
+      open: git.open,
+      out: (line: string) => out.push(line),
+      fail: (line: string) => err.push(line),
+    });
+    return { code, out, err, printed: [...out, ...err].join("\n"), ...git };
+  }
+
+  it("is revoked once the push is done, after the last git call, and nothing is said about it", async () => {
+    const token = revocable();
+
+    const result = await pushWith({}, token);
+
+    expect(result.code).toBe(EXIT_DONE);
+    expect(token.revoke).toHaveBeenCalledTimes(1);
+    expect(token.when).toEqual([result.calls.length]);
+    expect(subs(result.calls).at(-1)).toBe("push");
+    expect(result.err).toEqual([]);
+  });
+
+  it.each([
+    ["the fetch fails", { fetch: { status: 128, stderr: "fatal: no" } }, EXIT_FAILED],
+    ["the fetch times out", { fetch: { status: null, timedOut: true } }, EXIT_UNCHECKED],
+    ["origin's develop is the sha already", {}, EXIT_DONE],
+    ["the sha does not contain origin's develop", { ancestor: 1 }, EXIT_FAILED],
+    ["git cannot tell whether it does", { ancestor: 128 }, EXIT_FAILED],
+    ["the push fails", { push: { status: 1, stderr: "rejected" } }, EXIT_FAILED],
+    ["the push times out", { push: { status: null, timedOut: true } }, EXIT_UNCHECKED],
+  ])("is revoked when %s, and the exit code is the one it would have been", async (name, world: World, expected) => {
+    const token = revocable();
+    const sha = newSha();
+    // origin's develop is the sha already for the one case that says so.
+    const arranged = name === "origin's develop is the sha already" ? { ...world, remote: sha, develop: sha } : world;
+    const git = fakeGit(sha, arranged);
+    token.calls.current = git.calls;
+    const err: string[] = [];
+
+    const code = await runPush({ args: [sha], mint: token.mint, open: git.open, out: () => undefined, fail: (line: string) => err.push(line) });
+
+    expect(code).toBe(expected);
+    expect(token.revoke).toHaveBeenCalledTimes(1);
+    expect(token.when).toEqual([git.calls.length]);
+  });
+
+  it.each([
+    ["an empty token", ""],
+    ["a token with a line break", `${newToken()}\nusername=somebody`],
+  ])("is still handed to be revoked when it is refused as unusable: %s", async (_name, value) => {
+    const token = revocable({ token: value });
+
+    const result = await pushWith({}, token);
+
+    expect(result.code).toBe(EXIT_FAILED);
+    expect(token.revoke).toHaveBeenCalledTimes(1);
+    expect(subs(result.calls).includes("fetch")).toBe(false);
+  });
+
+  it("is never asked for, so never revoked, when a check that needs none refuses first", async () => {
+    const token = revocable();
+
+    const result = await pushWith({ develop: newSha() }, token);
+
+    expect(result.code).toBe(EXIT_FAILED);
+    expect(token.mint).not.toHaveBeenCalled();
+    expect(token.revoke).not.toHaveBeenCalled();
+  });
+
+  it("is reported when it cannot be revoked, with when it expires and without the token, and the exit code stays what it was", async () => {
+    const token = revocable({ result: { revoked: false, reason: "HTTP 500" }, expiresAt: "2026-12-22T13:00:00Z" });
+
+    const done = await pushWith({}, token);
+    const failed = await pushWith({ push: { status: 1, stderr: "rejected" } }, revocable({ result: { revoked: false, reason: "no answer" } }));
+
+    expect(done.code).toBe(EXIT_DONE);
+    expect(done.err).toEqual([
+      "bot: the installation token could not be revoked (HTTP 500), so it stays valid until it expires, at 2026-12-22T13:00:00Z.",
+    ]);
+    expect(leaks(done.printed, [String(token.token)])).toBe(false);
+    expect(failed.code).toBe(EXIT_FAILED);
+    expect(failed.err.at(-1)).toContain("could not be revoked (no answer)");
+  });
+
+  it("is reported, and nothing more, when revoking throws", async () => {
+    const token = revocable({ throws: true });
+
+    const result = await pushWith({}, token);
+
+    expect(result.code).toBe(EXIT_DONE);
+    expect(result.err).toHaveLength(1);
+    expect(result.err[0]).toContain("could not be revoked");
+    expect(leaks(result.printed, ["revoke blew up", String(token.token)])).toBe(false);
   });
 });
