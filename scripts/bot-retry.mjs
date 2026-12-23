@@ -20,6 +20,12 @@
  * Every read comes before the one write, so a refusal changes nothing on GitHub. It
  * does not wait for the result of the re-run.
  *
+ * A re-run of a publish repeats only the failed jobs and the ones after them, so the checks of
+ * its first job are not repeated: the job that publishes to npm refuses, in its own words, if
+ * they passed more than an hour before, and then the way on is a run started by hand from the
+ * tag. The output says so. A re-run that only has to reach the registry is not affected, since
+ * that job's check comes after its skip for a version npm already serves.
+ *
  * A re-run made here is made by the bot, which is what deploy.yml's production job
  * needs: it runs only when the bot started the run, so a production deploy cannot be
  * repeated by anyone else. Its first step still asks staging, so a production re-run
@@ -155,6 +161,13 @@ async function retry({ parsed, github, now, out }) {
   out(`  run:   ${id}`);
   out(`  url:   ${page}`);
   out("  This did not wait for the result: watch the run.");
+  if (workflow.name === "publish") {
+    // The job that publishes to npm refuses gates that passed more than an hour before
+    // (MAX_GATE_AGE_SECONDS in publish.yml), and a re-run does not repeat them.
+    out("  Only the failed jobs, and the jobs that wait for them, run again. If publish-npm is one of them and the");
+    out("  checks passed more than an hour ago, it refuses on purpose: start publish.yml by hand from the tag instead,");
+    out("  which runs every job again.");
+  }
   return EXIT_DONE;
 }
 

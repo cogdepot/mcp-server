@@ -2,19 +2,74 @@ name: publish
 
 # Publishes the npm package and the MCP Registry entry from one tag.
 #
-# Both hops authenticate off the SAME OIDC token and no long-lived secret
+# Both hops authenticate off the SAME kind of OIDC token and no long-lived secret
 # exists in this repository. The registry's own sample workflow publishes npm
 # with an NPM_TOKEN; that part is deliberately not copied. npm trusted
-# publishing removes the token entirely and attaches a provenance attestation by
-# default, which matters more here than usual - this package is a thing a
-# stranger lets run on their machine holding their API key, and `postmark-mcp`
-# is the precedent for why that attestation is worth having.
+# publishing removes the token entirely and attaches a provenance attestation, which
+# matters more here than usual - this package is a thing a stranger lets run on
+# their machine holding their API key, and `postmark-mcp` is the precedent for why
+# that attestation is worth having.
+#
+# SIX JOBS, and only two of them can ask for an OIDC token:
+#
+#   checks            no token. Installs with the install scripts on, tests, builds,
+#                     smokes, and runs the two gates that read production (drift and
+#                     route-ready). That is every piece of third-party code that
+#                     runs to test the release. What it hands on is the time the
+#                     gates passed and the sha256 of the tarball it would pack. It
+#                     publishes nothing, and nothing it makes is published.
+#   package           no token. A fresh checkout, `npm ci --ignore-scripts`, the
+#                     build and the pack: no tests, no install scripts, no cache
+#                     from another job. Hands on the tarball and its sha256.
+#   source            no token. Checks out the tag and runs no npm and nothing from
+#                     the package: it reads the committed package.json and
+#                     server.json, checks them against the tag and digests them.
+#   publish-npm       id-token. Holds the tarball to the committed package.json and
+#                     to the tarball the tests ran against, and publishes exactly
+#                     that file. It checks nothing out, installs nothing but one
+#                     pinned npm, and runs nothing from the repository or the package.
+#   readback          no token. Installs what npm now serves and runs it, which is
+#                     third-party code again (the package's own dependencies).
+#   publish-registry  id-token. Holds server.json to the committed one and runs one
+#                     pinned binary, checked against its own digest.
+#
+#   checks ---+
+#   package --+--> publish-npm --> readback --> publish-registry
+#   source ---+--------------------------------------^
+#
+# Why the split: a job that holds `id-token: write` can mint an OIDC token for ANY
+# step in it, and npm trusted publishing and the registry both trust that token. The
+# job used to run `npm ci`, the tests and the read-back as well, so a dependency
+# release that had gone bad could have published as this package. Now no code that
+# came from a dependency runs where a token can be minted, and what the two jobs
+# that can are given is checked against the commit rather than against the job that
+# made it.
+#
+# What the checks of the tarball close, and what they do not. The tarball's
+# package.json and server.json are held to the committed files; the archive is held
+# to what npm itself writes (every tar header rebuilt and compared, only the file
+# names this package ships, one small gzip member), so that what npm reads from it is
+# what was checked: no second manifest, no `publishConfig`, no scripts or dependencies
+# the manifest does not have, and no binding.gyp or npm-shrinkwrap.json, which npm
+# acts on without touching package.json. What they do NOT close: the other files,
+# the compiled dist/ and the documents, are whatever `package` built, and nothing
+# holds them to the source. `package` runs no install script, but it runs the
+# TypeScript compiler and what the compiler loads, and a hostile one could write a
+# dist/ that does not match the source. The tarball is then published under the real
+# tag with valid provenance, because provenance says which run made the file and not
+# that it matches the source. The equality with the tarball `checks` tested catches
+# an install script that changed the tested build; it cannot catch a compiler that
+# changes both the same way. Closing that means rebuilding somewhere the compiler is
+# not trusted, which this does not do.
 #
 # PREREQUISITES, none of which this workflow can create:
 #   1. The npm org `cogdepot` exists and the package name is claimed.
 #   2. npm trusted publishing is configured for cogdepot/mcp-server with THIS
 #      filename. Renaming this file silently breaks publishing until the npm
-#      side is updated to match.
+#      side is updated to match. The configuration names the repository, the
+#      filename and, if one is set, an environment. It names no job, so the
+#      publish-npm job needs nothing changed there; if an environment is ever set
+#      on the npm side, publish-npm needs the same `environment:` here.
 #   3. The repository is public, so Glama and PulseMCP can index it.
 
 on:
@@ -35,39 +90,57 @@ on:
   # do.
   workflow_dispatch:
 
+# Nothing here asks for more than reading the repository. The two jobs that
+# publish say what they need themselves, and say nothing else: a job's own
+# `permissions` replaces this block, it does not add to it.
 permissions:
-  id-token: write # OIDC, for npm trusted publishing AND mcp-publisher
   contents: read
 
 jobs:
-  publish:
+  checks:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      gates_passed_at: ${{ steps.gates.outputs.gates_passed_at }}
+      tarball_sha256: ${{ steps.compare.outputs.tarball_sha256 }}
     steps:
+      - name: The ref must be a v* tag
+        # workflow_dispatch accepts any ref. Everything downstream derives the
+        # version by stripping refs/tags/v off GITHUB_REF, so a branch run would
+        # carry "refs/heads/main" as its version into the checks below and only
+        # fail once it reached npm. Refuse it here, where the message says why.
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/v*) echo "ref: $GITHUB_REF" ;;
+            *) echo "::error::$GITHUB_REF is not a v* tag. Dispatch this workflow from the release tag."; exit 1 ;;
+          esac
+
+      # The commit the run was started on, not whatever the tag names by the time
+      # this job gets a runner: every job that checks out takes this one.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.sha }}
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+          # Exact, and the same in `package`: the two tarballs are compared as bytes,
+          # and another Node may compress, or its npm pack, the same files differently.
+          node-version: "22.24.0"
           cache: npm
 
-      - name: Ensure npm can do trusted publishing
-        # Trusted publishing needs npm >= 11.5.1. Node 22 bundles 10.9.2, which
-        # does NOT support it - and the failure mode is quiet: npm falls back to
-        # wanting a token and the publish fails on auth, pointing at credentials
-        # rather than at the version. Upgrade explicitly and assert it.
-        run: |
-          set -euo pipefail
-          npm install -g npm@latest
-          VERSION=$(npm --version)
-          echo "npm $VERSION"
-          node -e "
-            const [maj, min, patch] = process.argv[1].split('.').map(Number);
-            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && patch >= 1)));
-            if (!ok) { console.error('npm ' + process.argv[1] + ' is below 11.5.1'); process.exit(1); }
-          " "$VERSION"
-
       - run: npm ci
+
+      # `npm publish` of a tarball does not run `prepublishOnly` (npm runs a
+      # package's scripts only when it publishes a directory), and this release
+      # publishes a tarball. `prepublishOnly` is `npm run verify`, so its checks are
+      # run here, before anything is packed: version:check, typecheck, coverage, and
+      # the build and the smoke test that `npm run smoke` is made of. The steps
+      # below that share a name with one of them are those checks.
+      - name: The version carriers must agree
+        run: npm run version:check
+
       - run: npm run typecheck
       - run: npm run coverage
       - run: npm run build
@@ -107,11 +180,37 @@ jobs:
         # stays useful anyway: a production rollback would trip it again.
         run: npm run route-ready:prod
 
+      - name: Record when the gates passed
+        id: gates
+        # The two gates above read production, so they are only worth what their
+        # age is. A re-run of failed jobs does not repeat a job that passed, and can
+        # come up to 30 days later, so publish-npm is handed the time and refuses to
+        # publish on gates older than its limit.
+        run: echo "gates_passed_at=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Pack what was tested, to be compared with the tarball package makes
+        id: compare
+        # Nothing here is uploaded. publish-npm requires the tarball `package` made,
+        # from a clean install with no install scripts, to be byte for byte the one
+        # this job just tested, so that what is published is what was smoke-tested.
+        # npm writes tarballs with fixed times and a fixed order, so the same files
+        # give the same tarball from the same Node and npm, which both jobs pin.
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/tested"
+          npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/tested" > "$RUNNER_TEMP/tested.json"
+          TARBALL=$(node -p "const packs = require(process.env.RUNNER_TEMP + '/tested.json'); if (packs.length !== 1) throw new Error('npm pack made ' + packs.length + ' tarballs'); packs[0].filename")
+          echo "tarball_sha256=$(sha256sum "$RUNNER_TEMP/tested/$TARBALL" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+  package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      tarball_sha256: ${{ steps.pack.outputs.tarball_sha256 }}
+    steps:
       - name: The ref must be a v* tag
-        # workflow_dispatch accepts any ref. Everything downstream derives the
-        # version by stripping refs/tags/v off GITHUB_REF, so a branch run would
-        # carry "refs/heads/main" as its version into the checks below and only
-        # fail once it reached npm. Refuse it here, where the message says why.
         run: |
           set -euo pipefail
           case "$GITHUB_REF" in
@@ -119,7 +218,80 @@ jobs:
             *) echo "::error::$GITHUB_REF is not a v* tag. Dispatch this workflow from the release tag."; exit 1 ;;
           esac
 
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.sha }}
+
+      # No `cache:`. The npm cache is written by the checks job, which runs the
+      # install scripts, and this job exists to start from nothing it wrote.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "22.24.0" # the same as in `checks`
+
+      # --ignore-scripts: the only dependencies with install scripts are esbuild and
+      # fsevents, both dev-only, and neither is used by the compiler. Nothing a
+      # dependency ships runs at install, and the build below runs only tsc.
+      - run: npm ci --ignore-scripts
+
+      - run: npm run build
+
+      - name: Pack the tarball that will be published
+        id: pack
+        # The one file npm will be handed. Its digest goes out as a job output,
+        # which reaches publish-npm by another route than the artifact does, so a
+        # file that changed on the way is refused there rather than published.
+        #
+        # --ignore-scripts: nothing in the package's own lifecycle runs while the
+        # tarball is made.
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF#refs/tags/v}"
+          mkdir release
+          npm pack --ignore-scripts --json --pack-destination release > pack.json
+          TARBALL=$(node -p "const packs = require('./pack.json'); if (packs.length !== 1) throw new Error('npm pack made ' + packs.length + ' tarballs'); packs[0].filename")
+          [ "$TARBALL" = "cogdepot-mcp-server-${VERSION}.tgz" ] || { echo "::error::npm pack made $TARBALL, not cogdepot-mcp-server-${VERSION}.tgz"; exit 1; }
+          (cd release && ls -l && sha256sum "$TARBALL")
+          {
+            echo "tarball=$TARBALL"
+            echo "tarball_sha256=$(sha256sum "release/$TARBALL" | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-package
+          path: release/
+          if-no-files-found: error
+          # Matches the 30 days GitHub allows a failed run to be re-run (see
+          # RERUN_WINDOW_DAYS in scripts/bot-retry.mjs): a re-run of a later job
+          # reads this artifact, and one made on the last day still finds it.
+          retention-days: 30
+          # A re-run of every job makes the artifact again under the same name.
+          overwrite: true
+
+  source:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      package_json_sha256: ${{ steps.digests.outputs.package_json_sha256 }}
+      server_json_sha256: ${{ steps.digests.outputs.server_json_sha256 }}
+    steps:
+      - name: The ref must be a v* tag
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/v*) echo "ref: $GITHUB_REF" ;;
+            *) echo "::error::$GITHUB_REF is not a v* tag. Dispatch this workflow from the release tag."; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.sha }}
+
       - name: Version must match the tag in all three places
+        # Reads two JSON files with node and runs no npm and no file of the
+        # package. Everything a job that can publish is held to is decided here,
+        # from the commit itself.
         run: |
           set -euo pipefail
           TAG_VERSION="${GITHUB_REF#refs/tags/v}"
@@ -138,27 +310,283 @@ jobs:
           # fails there with a message that does not name the cause.
           [ "$MCP_NAME" = "$SRV_NAME" ] || { echo "::error::package.json mcpName ($MCP_NAME) != server.json name ($SRV_NAME)"; exit 1; }
 
+      - name: Digest the committed package.json and server.json
+        id: digests
+        # What publish-npm holds the tarball's package.json to, and what
+        # publish-registry holds server.json to. A manifest can carry settings npm
+        # acts on at publish time (publishConfig, scripts, dependencies), and
+        # server.json names where the registry entry points, so neither is taken from
+        # a job that ran dependency code.
+        run: |
+          set -euo pipefail
+          sha256sum package.json server.json
+          {
+            echo "package_json_sha256=$(sha256sum package.json | cut -d ' ' -f 1)"
+            echo "server_json_sha256=$(sha256sum server.json | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-json
+          path: server.json
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  publish-npm:
+    needs: [checks, package, source]
+    runs-on: ubuntu-latest
+    # The only job that can publish to npm. No `contents`: it checks nothing out.
+    permissions:
+      id-token: write # OIDC, for npm trusted publishing
+    steps:
+      - name: The ref must be a v* tag
+        # The same guard as in the jobs before it, repeated because this job decides
+        # what npm is told, and must not rely on a job upstream having looked.
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/v*) echo "ref: $GITHUB_REF" ;;
+            *) echo "::error::$GITHUB_REF is not a v* tag. Dispatch this workflow from the release tag."; exit 1 ;;
+          esac
+
+      # Before the artifact is read, so that the node the checks below use is this
+      # one and not whatever the runner image carries. registry-url is what npm
+      # reads its registry from; it holds no credential.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-package
+          path: release
+
+      - name: The tarball must be the one built from this tag, and the one that was tested
+        # What npm is about to be given is a file made by a job that ran dependency
+        # code, so it is held to things that job cannot decide:
+        #   - its name is the tag's, and its sha256 is the one `package` printed;
+        #   - it is byte for byte the tarball `checks` tested (see that job);
+        #   - it is ONE gzip member that fills the file, small, with the right CRC and
+        #     length, and inside it a tar archive that is canonical: each entry's 512
+        #     byte header is rebuilt from its name, size and mode and must equal the one
+        #     read, so there is no byte that the reader here and npm's reader (pacote,
+        #     node-tar, which strips the top folder, rewrites some names and reads on
+        #     past a header it rejects) could take differently; bodies are padded with
+        #     zeros; the archive ends with the two empty blocks and nothing else;
+        #   - every name is one this package ships (see TOP_LEVEL and DIST below), so
+        #     there is no second package.json in another folder, no `C:package.json`
+        #     that node-tar rewrites onto the manifest, and no binding.gyp or
+        #     npm-shrinkwrap.json, which npm acts on without touching package.json;
+        #   - the one package/package.json is the committed one, byte for byte
+        #     (`npm pack` copies it as it is, line endings included). This is what
+        #     closes publishConfig, scripts, dependencies and the name and version:
+        #     a manifest can carry settings npm acts on while it publishes, such as a
+        #     proxy for the very exchange that carries the OIDC token.
+        # What this does not close is in the header of this file: the contents of the
+        # other files are whatever `package` built.
+        # No `npm run`, no `node scripts/`: the repository is not checked out, and the
+        # reader is the node program in this step.
+        env:
+          TARBALL: ${{ needs.package.outputs.tarball }}
+          TARBALL_SHA256: ${{ needs.package.outputs.tarball_sha256 }}
+          TESTED_TARBALL_SHA256: ${{ needs.checks.outputs.tarball_sha256 }}
+          PACKAGE_JSON_SHA256: ${{ needs.source.outputs.package_json_sha256 }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF#refs/tags/v}"
+          [ "$TARBALL" = "cogdepot-mcp-server-${VERSION}.tgz" ] || { echo "::error::the package job packed $TARBALL, not the tarball of $VERSION"; exit 1; }
+          [ -f "release/$TARBALL" ] || { echo "::error::release/$TARBALL was not in the artifact"; exit 1; }
+          printf '%s  %s\n' "$TARBALL_SHA256" "release/$TARBALL" | sha256sum --check --strict -
+          [ "$TARBALL_SHA256" = "$TESTED_TARBALL_SHA256" ] || { echo "::error::the tarball is not the one the checks job tested (sha256 $TARBALL_SHA256, tested $TESTED_TARBALL_SHA256). A re-run of failed jobs compares the same two again. Start the publish workflow by hand from the tag v$VERSION, which makes both again; if they still differ, find out why before publishing."; exit 1; }
+          TARBALL_PATH="release/$TARBALL" node - <<'NODE'
+          const { createHash } = require("node:crypto");
+          const { readFileSync } = require("node:fs");
+          const { crc32, inflateRawSync } = require("node:zlib");
+
+          const refuse = (why) => {
+            console.error(`::error::the tarball is refused: ${why}`);
+            process.exit(1);
+          };
+
+          // What this package ships: the files its package.json lists (and the ones npm always
+          // adds) and dist/ as tsc writes it. src/publish-workflow.test.ts derives all of it from
+          // package.json, tsconfig.json and a pack made by the real npm, so a change to any of
+          // them fails there first, not here.
+          const TOP_LEVEL = ["package.json", "README.md", "PRIVACY.md", "CHANGELOG.md", "LICENSE", "SECURITY.md"];
+          const DIST = /^dist\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.(?:js|js\.map|d\.ts|json)$/;
+          const MAX_PACKED = 4 * 1024 * 1024;
+          const MAX_UNPACKED = 32 * 1024 * 1024;
+
+          const committed = process.env.PACKAGE_JSON_SHA256 ?? "";
+          if (!/^[0-9a-f]{64}$/.test(committed)) refuse("the committed package.json has no digest");
+
+          // One gzip member that fills the file: a 10 byte header with no optional field, a
+          // deflate stream, then the CRC and the length, then the end. Every reader then sees
+          // the same bytes, whatever it does with data after a member.
+          const file = readFileSync(process.env.TARBALL_PATH);
+          if (file.length > MAX_PACKED) refuse(`it is over ${MAX_PACKED} bytes, and a real one is a few hundred thousand: find out what grew`);
+          if (file.length < 18 || file[0] !== 0x1f || file[1] !== 0x8b || file[2] !== 8 || file[3] !== 0) refuse("it is not a gzip member with no optional header field");
+          let inflated;
+          try {
+            inflated = inflateRawSync(file.subarray(10), { info: true, maxOutputLength: MAX_UNPACKED });
+          } catch {
+            refuse("its deflate stream is cut short or inflates to more than this reads");
+          }
+          const archive = inflated.buffer;
+          const end = 10 + inflated.engine.bytesWritten;
+          if (end + 8 !== file.length) refuse("it is not one gzip member that fills the file");
+          if (file.readUInt32LE(end) !== crc32(archive) || file.readUInt32LE(end + 4) !== archive.length) refuse("its gzip trailer is not that of what it inflates to");
+
+          // The 512 byte header npm writes for a file. Everything but the name and size is the
+          // same for every file: mode 644, 1985-10-26T08:15:00Z, no owner, no link, plain ustar.
+          const header = (name, size) => {
+            const block = Buffer.alloc(512);
+            block.write(name, 0, "latin1");
+            block.write("000644 \x00", 100, "latin1");
+            block.write(`${size.toString(8).padStart(10, "0")} \x00`, 124, "latin1");
+            block.write("3560116604 \x00", 136, "latin1");
+            block.fill(0x20, 148, 156);
+            block.write("0", 156, "latin1");
+            block.write("ustar\x0000", 257, "latin1");
+            block.write("000000 \x00", 329, "latin1");
+            block.write("000000 \x00", 337, "latin1");
+            let sum = 0;
+            for (const byte of block) sum += byte;
+            block.write(`${sum.toString(8).padStart(6, "0")} \x00`, 148, "latin1");
+            return block;
+          };
+
+          // Each header is read for its name and size, rebuilt, and must equal the one read,
+          // so no byte of it can mean one thing to this and another to npm's reader. The names are
+          // the ones listed above, so nothing npm rewrites or acts on (C:package.json, a binding.gyp,
+          // an npm-shrinkwrap.json, a second package.json) is there to be read. Bodies are padded
+          // with zeros, and the archive ends with the two empty blocks and nothing else.
+          const seen = new Set();
+          let manifest;
+          let at = 0;
+          while (archive.length - at > 1024) {
+            const head = archive.subarray(at, at + 512);
+            const stop = head.indexOf(0);
+            const name = head.toString("latin1", 0, stop < 0 || stop > 100 ? 100 : stop);
+            const rest = name.startsWith("package/") ? name.slice(8) : undefined;
+            if (rest === undefined || !(TOP_LEVEL.includes(rest) || DIST.test(rest))) refuse(`an entry is not a file this package ships: ${JSON.stringify(name.slice(0, 80))}`);
+            if (seen.has(name)) refuse(`two entries have the same name: ${name}`);
+            seen.add(name);
+            const size = parseInt(head.toString("latin1", 124, 134), 8);
+            if (!header(name, size).equals(head)) refuse(`the header of ${name} is not the one npm writes for it`);
+            const next = at + 512 + Math.ceil(size / 512) * 512;
+            if (next + 1024 > archive.length || archive.subarray(at + 512 + size, next).some((byte) => byte !== 0)) refuse(`the body of ${name} is cut short or padded with more than zeros`);
+            if (name === "package/package.json") manifest = archive.subarray(at + 512, at + 512 + size);
+            at = next;
+          }
+          if (archive.length - at !== 1024 || archive.subarray(at).some((byte) => byte !== 0)) refuse("it does not end with the two empty blocks npm writes");
+          if (manifest === undefined) refuse("it holds no package.json");
+          if (createHash("sha256").update(manifest).digest("hex") !== committed) refuse("its package.json is not the committed one");
+          console.log(`ok: ${seen.size} files, every header the one npm writes, and package/package.json is the committed one`);
+          NODE
+
+      - name: Ensure npm can do trusted publishing
+        # Trusted publishing needs npm >= 11.5.1 on Node 22.14 or later. Node 22
+        # bundles 10.9.2, which does NOT support it - and the failure mode is
+        # quiet: npm falls back to wanting a token and the publish fails on auth,
+        # pointing at credentials rather than at the version.
+        #
+        # An exact version, not a moving tag. The newest npm needs a newer Node
+        # than "22" is guaranteed to give (its `engines` is ^22.22.2 or later),
+        # and what a release is published with should not change between the day
+        # it is tagged and the day it is re-run. 11.21.3 was the last 11.x when
+        # this was pinned; its `engines` is ^20.17.0 || >=22.9.0. To move it:
+        # check `npm view npm@<version> engines`, keep it at or above 11.5.1, and
+        # change it here and nowhere else.
+        env:
+          NPM_VERSION: "11.21.3"
+        run: |
+          set -euo pipefail
+          npm install -g "npm@${NPM_VERSION}" --ignore-scripts
+          VERSION=$(npm --version)
+          echo "npm $VERSION"
+          [ "$VERSION" = "$NPM_VERSION" ] || { echo "::error::npm is $VERSION, not the pinned $NPM_VERSION"; exit 1; }
+
       - name: Publish to npm
         # No NODE_AUTH_TOKEN. Trusted publishing supplies the credential from
-        # the OIDC token above, and provenance is attached by default.
+        # the OIDC token above.
+        #
+        # The tarball, not the directory: what is published is the file whose
+        # digest was just checked, and no script of the package runs. npm does not
+        # run lifecycle scripts for a tarball in any case; --ignore-scripts says
+        # it where a reader can see it.
+        #
+        # --provenance, explicitly. Left to itself npm turns provenance on when the
+        # package is already public, and a package that does not exist yet is not,
+        # so the first publish would go out with no attestation and no error.
+        # Given the flag, it either attaches one or fails, which is what SECURITY.md
+        # promises a reader and the default does not. The attestation names the
+        # tarball's own sha512 and the repository, commit and workflow run it reads
+        # from the OIDC token, whichever job made the file.
         #
         # Skipped when npm already serves this version, which is what makes a
         # re-run useful. npm refuses to republish a version and allows no free
         # unpublish, so without this guard the only failure mode of a re-run is
         # the step that already succeeded, and the steps that did NOT run - the
         # registry publish - stay unreachable forever. Skipping is safe because
-        # the very next step re-verifies the artefact npm actually serves; it
+        # the read-back job re-verifies the artefact npm actually serves; it
         # does not take "already published" on trust. The one gap is that
-        # step's exit 2: if npm is not seen serving the version within its
-        # wait, the registry steps run with nothing verified, on a warning.
+        # job's exit 2: if npm is not seen serving the version within its
+        # wait, the registry job runs with nothing verified, on a warning.
+        #
+        # The check of the gates' age comes AFTER that skip, so a re-run made to
+        # reach the registry job still works however old the run is. Re-running
+        # failed jobs does not repeat the checks job, so a publish re-run
+        # an hour or a month later would otherwise publish on drift and route-ready
+        # results from then, which a production rollback in between makes wrong. Past
+        # the limit it refuses, and a run started by hand from the tag repeats
+        # everything. The limit covers a normal run with its queueing between
+        # jobs (the whole workflow takes a few minutes before this step) with a wide
+        # margin, and no more. A missing time, one that is not a plain number, and one
+        # in the future are all treated as too old. README.md and the output of
+        # `npm run bot -- retry` say "an hour": change them with this number.
+        env:
+          GATES_PASSED_AT: ${{ needs.checks.outputs.gates_passed_at }}
+          MAX_GATE_AGE_SECONDS: "3600"
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF#refs/tags/v}"
           if npm view "@cogdepot/mcp-server@$VERSION" version >/dev/null 2>&1; then
-            echo "npm already serves $VERSION. Skipping publish; the next step still verifies it."
+            echo "npm already serves $VERSION. Skipping publish; the next job still verifies it."
             exit 0
           fi
-          npm publish --access public
+          # What the checks job sent is not echoed back: it is only ever a plain number here.
+          stale() {
+            echo "::error::the checks that gate this publish $1. A re-run of failed jobs does not repeat them, and this publish would rest on them as they were. Start the publish workflow by hand from the tag v$VERSION, which runs every job again."
+            exit 1
+          }
+          case "$GATES_PASSED_AT" in
+            ''|*[!0-9]*) stale "have no recorded time that is a plain number" ;;
+          esac
+          [ "${#GATES_PASSED_AT}" -le 12 ] || stale "have a recorded time that is not a time"
+          AGE=$(( $(date +%s) - 10#$GATES_PASSED_AT ))
+          if [ "$AGE" -lt 0 ]; then stale "passed in the future, by $(( -AGE )) seconds"; fi
+          if [ "$AGE" -gt "$MAX_GATE_AGE_SECONDS" ]; then stale "passed $AGE seconds ago, and the limit is $MAX_GATE_AGE_SECONDS"; fi
+          echo "the gates passed $AGE seconds ago"
+          npm publish "./release/cogdepot-mcp-server-${VERSION}.tgz" --access public --provenance --ignore-scripts
+
+  readback:
+    needs: publish-npm
+    runs-on: ubuntu-latest
+    # Runs the published package and what it depends on, so it holds no token: no
+    # id-token, and nothing but the right to read this repository.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "22"
 
       - name: The published package must advertise what was built
         # Everything before this tested the SOURCE. This installs the tarball
@@ -193,9 +621,9 @@ jobs:
         #      command line was refused: the job fails here, before the
         #      registry publish. Any other non-zero code fails the same way.
         #   2  npm was never seen serving it within the wait, so nothing was
-        #      proven either way: a warning, and the registry steps run. That is
+        #      proven either way: a warning, and the registry job runs. That is
         #      not a verdict on the package. Failing here would skip the
-        #      registry steps for a release npm may well serve, as it did for
+        #      registry job for a release npm may well serve, as it did for
         #      0.8.0; a re-run recovers that now, but a slow CDN should not turn
         #      a release into a manual recovery.
         run: |
@@ -209,14 +637,62 @@ jobs:
           fi
           exit "$code"
 
-      - name: Install mcp-publisher
-        # Pinned, not `latest`: a publisher release must not be able to change
-        # what a tagged release does.
-        env:
-          MCP_PUBLISHER_VERSION: v1.8.1
+  publish-registry:
+    needs: [source, readback]
+    runs-on: ubuntu-latest
+    # The only other job that can ask for an OIDC token: mcp-publisher logs in to
+    # the registry with it. No `contents`: it checks nothing out.
+    permissions:
+      id-token: write # OIDC, for mcp-publisher
+    steps:
+      - name: The ref must be a v* tag
         run: |
           set -euo pipefail
-          curl -fL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+          case "$GITHUB_REF" in
+            refs/tags/v*) echo "ref: $GITHUB_REF" ;;
+            *) echo "::error::$GITHUB_REF is not a v* tag. Dispatch this workflow from the release tag."; exit 1 ;;
+          esac
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-json
+          path: release
+
+      - name: server.json must be the committed one, for this tag
+        # The registry entry is made from this file, so it is held to the file in the
+        # commit, which the source job digested and no dependency code touched: the
+        # same bytes, so the same name, package, version and remote URL. Its version
+        # is then compared with the tag again here, since this job decides what the
+        # registry is told. It is then copied to where mcp-publisher looks for it.
+        env:
+          SERVER_JSON_SHA256: ${{ needs.source.outputs.server_json_sha256 }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF#refs/tags/v}"
+          printf '%s  %s\n' "$SERVER_JSON_SHA256" "release/server.json" | sha256sum --check --strict -
+          SRV_VERSION=$(node -p "require('./release/server.json').version")
+          PKG_INNER=$(node -p "require('./release/server.json').packages[0].version")
+          [ "$SRV_VERSION" = "$VERSION" ] || { echo "::error::server.json version $SRV_VERSION does not match the tag"; exit 1; }
+          [ "$PKG_INNER" = "$VERSION" ] || { echo "::error::server.json packages[0].version $PKG_INNER does not match the tag"; exit 1; }
+          cp release/server.json server.json
+
+      - name: Install mcp-publisher
+        # Pinned, not `latest`: a publisher release must not be able to change
+        # what a tagged release does. And checked: the version names a release
+        # whose files could in principle be replaced, the digest names these bytes.
+        # The digest is the sha256 GitHub reports for that release asset
+        # (`gh api repos/modelcontextprotocol/registry/releases/tags/<version>`).
+        # To move the pin, change both values together, from the same release.
+        env:
+          MCP_PUBLISHER_VERSION: v1.8.1
+          MCP_PUBLISHER_ASSET: mcp-publisher_linux_amd64.tar.gz
+          MCP_PUBLISHER_SHA256: a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc
+        run: |
+          set -euo pipefail
+          [ "$(uname -s)-$(uname -m)" = "Linux-x86_64" ] || { echo "::error::the pinned mcp-publisher is for Linux x86_64, and this is $(uname -s)-$(uname -m)"; exit 1; }
+          curl -fL -o "$RUNNER_TEMP/$MCP_PUBLISHER_ASSET" "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${MCP_PUBLISHER_ASSET}"
+          printf '%s  %s\n' "$MCP_PUBLISHER_SHA256" "$RUNNER_TEMP/$MCP_PUBLISHER_ASSET" | sha256sum --check --strict -
+          tar xzf "$RUNNER_TEMP/$MCP_PUBLISHER_ASSET" mcp-publisher
 
       - name: Authenticate to the MCP Registry
         # github-oidc, not github: the latter is the interactive device-code flow.
@@ -229,8 +705,9 @@ jobs:
         # Everything from here on runs AFTER npm publish, which cannot be
         # replayed. A DNS blip in this step would strand a version on npm with
         # no registry entry - the same outcome 0.8.0 had from a different cause.
-        # workflow_dispatch makes that recoverable now, but a coin flip should
-        # not turn a release into a manual recovery.
+        # workflow_dispatch makes that recoverable now, and so does re-running
+        # this job alone, but a coin flip should not turn a release into a manual
+        # recovery.
         run: |
           set -uo pipefail
           for attempt in 1 2 3; do

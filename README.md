@@ -1041,7 +1041,9 @@ npm run version:check
 
 That check is the load-bearing half. It runs inside `verify` and
 `verify:local`, and `prepublishOnly` runs `verify`, so a drifted tree cannot
-reach npm. `src/version.test.ts` asserts the same invariant from the test
+reach npm by a `npm publish` of the directory. `publish.yml` publishes a tarball,
+for which npm runs no lifecycle script, so its `checks` job runs the same checks
+itself, and nothing is published until that job has passed (see [Promoting and tagging](#promoting-and-tagging)). `src/version.test.ts` asserts the same invariant from the test
 suite, reading the carrier list out of `scripts/version.mjs` so the guard and
 the tool that fixes it cannot disagree about what a carrier is.
 
@@ -1209,6 +1211,79 @@ without this tool's checks of the version, the sha and CHANGELOG.md, the "Releas
 order" hold included. It is kept until this tool has made its first release, and
 will be removed.
 
+**`publish.yml` is six jobs, and only two of them can ask for an OIDC token.** A job
+that holds `id-token: write` can mint a token for any step in it, and npm trusted
+publishing and the MCP Registry both trust that token. So everything that runs code
+from a dependency runs in a job that has none, and what the two that have it are given
+is held to the commit, not to the job that made it:
+
+| Job | Token | What it does |
+|---|---|---|
+| `checks` | none | `npm ci` with install scripts, the checks `prepublishOnly` would have run (`version:check`, typecheck, coverage, build, smoke), `drift`, `route-ready:prod`; then the time the gates passed, and the sha256 of the tarball it would pack. It publishes nothing and nothing it makes is published |
+| `package` | none | A fresh checkout, `npm ci --ignore-scripts` (only the dev-only esbuild and fsevents have install scripts, and the compiler uses neither), no npm cache, `npm run build`, `npm pack`. No tests. Its tarball and the tarball's sha256 are what is published |
+| `source` | none | Checks out the tag and runs no npm and nothing of the package: checks `package.json` and `server.json` against the tag, and digests the committed files; `server.json` goes on as an artifact |
+| `publish-npm` | `id-token` | Needs all three. Refuses a ref that is not a `v*` tag; checks the tarball's name and sha256, that it is byte for byte the one `checks` tested, that it is one small gzip member holding a tar archive whose every header equals the one npm writes for that file and whose names are only files this package ships, with exactly one `package/package.json`, and that this one is the committed one byte for byte; installs the pinned npm; publishes with `--access public --provenance --ignore-scripts`, unless npm already serves the version; and refuses to publish on gates older than an hour. It checks nothing out and runs nothing from the repository or the package |
+| `readback` | none | `verify:published`, below: it installs and runs what npm now serves, which is dependency code |
+| `publish-registry` | `id-token` | Checks `server.json` against the digest the `source` job made and against the tag, installs the pinned `mcp-publisher` after checking its sha256, logs in and publishes, with the same retries as before |
+
+Why the tarball is held to what npm writes, not just to a manifest: a manifest can carry
+settings npm acts on while it publishes (a `publishConfig` with a proxy, for the very
+exchange that carries the OIDC token, or scripts and dependencies), and what npm reads is not
+what a plain reader sees. It unpacks with the top folder stripped and without checking the
+folder's name (a `package.json` in another folder replaces the manifest), rewrites some names
+(`package/C:package.json` becomes `package.json`), reads on past a header it rejects with only
+a warning (so an entry's body can hold a manifest it then reads), and acts on files other than
+the manifest (`binding.gyp` adds an install script, `npm-shrinkwrap.json` picks dependency
+versions). So the job does not try to read the archive the way npm does and refuse the
+differences one by one. It rebuilds each entry's 512-byte header from the name and size (mode
+644, the time npm gives every file, no owner, no link, plain ustar) and requires the header
+read to equal it, byte for byte; it takes only names this package ships (the files in
+`package.json`'s `files` and what npm always adds, and `dist/` with plain names and the
+extensions `tsc` writes); it requires zero padding and exactly the two empty blocks npm writes
+at the end; and it requires the gzip file to be one member that fills the file (a 10-byte
+header with no optional field, a deflate stream, the CRC and length, then the end), under 4 MiB
+(the real one is about a quarter of a megabyte) and inflating to under 32 MiB (the real one is
+about 0.9 MB). Then the one `package/package.json` is compared with the committed one:
+`npm pack` copies it byte for byte, line endings included, so the comparison is of bytes.
+`src/publish-workflow.test.ts` derives the list of names from `package.json`, `tsconfig.json`
+and a real `npm pack`, and runs the real `npm pack` against the check, so a change to any of
+them, or a npm that writes headers differently, fails there and not at a release.
+
+**What this does not cover.** Everything in the tarball except `package.json` is whatever
+`package` built. It runs no install script, but it runs the TypeScript compiler and
+whatever the compiler loads, and a hostile one could write a `dist/` that does not match the
+source. That would be published under the real tag with valid provenance, because
+provenance says which run made the file, not that it matches the source. The check that the
+tarball equals the one `checks` tested catches an install script that changed the tested
+build, not a compiler that changes both the same way. Closing it means rebuilding
+somewhere the compiler is not trusted. Nor does it make `checks` harmless to the rest of
+the repository: that job runs install scripts with read access to it and no secret.
+
+**The gates have an age.** `drift` and `route-ready:prod` read production, and a re-run of
+failed jobs does not repeat a job that passed, so a `publish-npm` re-run made later would
+publish on results from then. `checks` records when the gates passed, and `publish-npm`
+refuses to publish when that was more than an hour ago (`MAX_GATE_AGE_SECONDS`; a normal run
+reaches the step within minutes), or when the time is missing, not a plain number, or in the
+future. It asks this after its skip for a version npm already serves, so a re-run that only has
+to reach the registry job still works. The way on, after a refusal, is to start the
+workflow by hand from the tag (Actions, then Run workflow, on the tag), which runs every job
+again.
+
+The npm that publishes is pinned to an exact version, 11.21.3, which is at least the 11.5.1
+trusted publishing needs and whose `engines` accept Node 22; it is not the newest npm,
+whose `engines` ask for a newer Node than "22" promises. To move it, check `npm view
+npm@<version> engines` and change the one value in the step "Ensure npm can do trusted
+publishing". `mcp-publisher` is pinned by release (`v1.8.1`) and by the sha256 GitHub
+reports for the `linux_amd64` asset of it; the two change together. Every action is
+pinned to a full commit, and every job that checks out takes the commit the run started
+on. `--provenance` is given explicitly because npm turns it on by itself only for a
+package that is already public, so the first publish of a new package would otherwise
+carry none and say nothing; with the flag npm attaches one or fails. The attestation names
+the tarball's own sha512 and the repository, commit and workflow run from the OIDC
+token, whichever job made the file. npm's trusted publisher names the repository, the
+workflow filename and, if set, an environment; it names no job, and `publish.yml` has no
+`environment`.
+
 `publish.yml` will not publish against a production API that does not
 understand what the package sends. It runs `route-ready:prod` after the drift
 check and before `npm publish`, and fails closed on both a not-deployed answer
@@ -1216,7 +1291,7 @@ and a could-not-check one. Neither is a basis for an irreversible publish: npm
 allows no free unpublish, so a release made on an unproven assumption is a
 deprecation notice forever, which is what 0.1.0 through 0.1.2 already are.
 
-After `npm publish`, and before the registry publish, `publish.yml` runs
+After `npm publish`, and before the registry publish, the `readback` job of `publish.yml` runs
 `verify:published -- <version> --wait-minutes=15`. That installs the tarball npm
 now serves and asks it what it advertises, because a publish can succeed and still
 ship the wrong thing - a stale `dist/`, a `files` list that omits a module, a build
@@ -1255,10 +1330,10 @@ cannot tell a release npm does not serve yet from a package that does not start.
 `publish.yml` asks for a 15 minute wait, three times the longest delay measured
 after a publish, because `npm publish` returns before npm serves the version. It
 then splits the exit code the way `verify.yml` splits `drift`'s. `0` carries on to
-the registry steps. `1`, and any code other than `0` and `2`, fails the job before
-them: the package is wrong, or npm serves it and it does not start. `2` prints a
-`::warning::` that the published package could not be checked and lets the registry
-steps run, because it says nothing about the package, and failing there would leave
+the registry job. `1`, and any code other than `0` and `2`, fails the job, and the
+registry job does not run: the package is wrong, or npm serves it and it does not start.
+`2` prints a `::warning::` that the published package could not be checked and lets
+the registry job run, because it says nothing about the package, and failing there would leave
 the registry entry of a release npm may well serve waiting on a manual re-run. A
 warning is a prompt to run `npm run verify:published -- <version>` by hand once npm
 serves it.
@@ -1269,8 +1344,22 @@ page (`.../actions/runs/<run id>`). It re-runs the failed jobs of that run as th
 bot, so no personal login is involved, and it makes that one call and does not wait
 for the result. A re-run is no longer how a release gets past npm's propagation
 delay, which the read-back now waits out itself; it is the way back from a failure
-after `npm publish`, such as a registry step that did not succeed, or from a failed
-deploy. It refuses unless the run is of this repository's own code, from
+after `npm publish`, such as a registry job that did not succeed, or from a failed
+deploy.
+
+What a re-run of `publish.yml` repeats is the failed jobs and the jobs that wait for them,
+with the outputs and artifacts the jobs that passed already made: a failed `publish-registry`
+runs only itself, and does not build, test or publish anything again; a failed `readback`
+runs itself and the registry job; a failed `publish-npm` runs itself and the two after it,
+and refuses, on purpose, if the `checks` job's gates passed more than an hour before (see
+above), in which case the way on is a run started by hand from the tag; a failed `checks`,
+`package` or `source` runs itself and everything after it. The artifacts are kept for 30
+days, as long as a run can be re-run. `retry` prints this too, for a publish run. A run
+started by hand from the tag runs all six jobs and makes the artifacts again; unlike
+`retry`, it has no check for a higher version already tagged, so starting one for an older
+tag that npm does not serve yet would publish the older version as npm's latest.
+
+`retry` refuses unless the run is of this repository's own code, from
 `publish.yml` or `deploy.yml`, started by a push or by hand, on `v<x.y.z>` (or on
 `production/v<x.y.z>` for `deploy.yml`), with that tag at the commit the run used;
 unless it finished and failed, timed out or was cancelled; and unless it first
@@ -1283,7 +1372,7 @@ a retried deploy would put an older version on a stage. A failed deploy of a
 only when the bot started the run.
 
 On a re-run of a publish, `npm publish` is skipped when npm already serves that
-version, so the steps after it - `verify:published` and the registry publish - are
+version, so the jobs after it - `readback` and the registry publish - are
 reachable. The skip is safe because
 `verify:published` still inspects the tarball npm actually serves; nothing takes
 "already published" on trust. The one gap is its exit `2`: if npm is not seen

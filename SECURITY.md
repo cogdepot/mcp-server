@@ -41,7 +41,7 @@ constraint is refused and the process exits rather than starting.
 
 Releases are published from GitHub Actions using npm trusted publishing, with no
 long-lived token in the repository, and carry a provenance attestation binding
-the tarball to the commit and workflow that built it:
+the tarball to the commit and the workflow run that made it:
 
 ```bash
 npm audit signatures
@@ -49,6 +49,28 @@ npm audit signatures
 
 If a version of this package ever appears without provenance, treat it as
 suspect and report it.
+
+The release is made in separate jobs so that no code from a dependency runs where
+the publishing credential can be asked for. Four jobs hold no credential: one
+installs, tests and checks against production; one packs the tarball from a fresh
+checkout with no install script and no cache; one reads the committed `package.json`
+and `server.json` and runs nothing from the package; and one installs and runs the
+published package afterwards. The job that publishes to npm holds the credential
+and runs no code from the repository or a dependency: it checks the tarball against
+the committed `package.json` byte for byte, against the tarball that was tested,
+and as an archive in which every entry's header is exactly the one npm writes and
+every name is a file this package ships (which also keeps out the other files npm
+acts on, such as `binding.gyp` and `npm-shrinkwrap.json`), installs one pinned
+version of npm, and publishes that file with no script run. The MCP Registry entry is made by a second
+such job that checks `server.json` against the committed file and the pinned
+publisher binary against its digest.
+
+What this does not guarantee: the rest of the tarball, the compiled `dist/`, is
+what the packing job built from the source. That job runs no install script, but it
+runs the TypeScript compiler, and a compromised compiler could write a `dist/` that
+does not match the source. It would be published under the real tag with valid
+provenance, because provenance says which workflow run made the file, not that the
+file matches the source. The release is also not rebuilt anywhere else to compare.
 
 The release tool that tags and promotes the repository (`npm run bot`) revokes the
 short-lived GitHub token it mints as soon as it is done with it, or at once if the

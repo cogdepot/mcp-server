@@ -713,6 +713,22 @@ describe("bot retry, when everything is in order", () => {
     expect(has(result.printed, "did not wait for the result")).toBe(true);
   });
 
+  it("says, for a publish, what a re-run repeats and what to do when the npm job refuses old checks, and not for a deploy", async () => {
+    const publish = createWorld();
+    const deploy = createWorld();
+    withRun(deploy, { path: ".github/workflows/deploy.yml@refs/tags/v0.12.0" });
+
+    const published = await retry(publish);
+    const deployed = await retry(deploy);
+
+    expect(published.code).toBe(0);
+    expect(has(published.printed, "Only the failed jobs, and the jobs that wait for them, run again.")).toBe(true);
+    expect(has(published.printed, "start publish.yml by hand from the tag")).toBe(true);
+    expect(has(published.printed, "more than an hour ago")).toBe(true);
+    expect(deployed.code).toBe(0);
+    expect(has(deployed.printed, "by hand from the tag")).toBe(false);
+  });
+
   it("asks for the permissions it needs and no more", async () => {
     const world = createWorld();
 

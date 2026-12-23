@@ -78,6 +78,35 @@ or removed.
     `node_modules/.bin` (npm puts the one of every parent folder on PATH), or behind a
     relative or an empty PATH entry is never run with the token in its environment. On Windows only `git.exe` counts. It stops, saying
     so, when there is none. Git is given the same cleaned PATH to find its own helpers with.
+- **`publish.yml` holds the publishing credential only where it publishes.** The job
+  that had `id-token: write` also ran `npm ci`, the tests, the read-back and an
+  unpinned latest npm, so code from any of them could have published as this package.
+  It is now six jobs. `checks` (install scripts on, tests, `drift`, `route-ready:prod`),
+  `package` (a fresh checkout, `npm ci --ignore-scripts`, no cache, build and pack, no
+  tests), `source` (digests of the committed `package.json` and `server.json`, running
+  nothing of the package) and `readback` (which runs the published package and its
+  dependencies) have no token. `publish-npm` and `publish-registry` are the only jobs
+  with `id-token: write`; they check out nothing and run only a pinned npm (11.21.3) and a
+  pinned `mcp-publisher`, the latter now checked against its sha256 before it is unpacked,
+  as it was not. The tarball is held to the committed `package.json` byte for byte (a
+  manifest can carry a `publishConfig` that npm acts on while it publishes), to the
+  tarball `checks` tested, and to being canonical: one small gzip member, every tar header
+  equal to the one npm writes for that file, only names this package ships (so no second
+  manifest in another folder, no `C:package.json` that npm rewrites onto the manifest, no
+  `binding.gyp` or `npm-shrinkwrap.json`, and nothing in a header that npm reads another
+  way), zero padding and npm's own end of archive; `server.json` is held to the committed
+  file. npm publishes with `--provenance` given explicitly, because
+  by default it attaches provenance only to a package that is already public, and
+  `--ignore-scripts`. A `dist/` changed by a hostile compiler would still be published
+  with valid provenance; SECURITY.md says so. The skip when npm already serves the version,
+  the 15 minute wait, and the warning on exit 2 are as they were.
+- **A re-run of failed jobs no longer repeats the whole publish, and the npm job refuses old
+  gates.** `rerun-failed-jobs` now repeats only the failed job and the ones after it, so a
+  failed registry job does not build, test or publish again. A passed `checks` job is not
+  repeated either, so `publish-npm` refuses to publish when `drift` and `route-ready:prod`
+  passed more than an hour ago (or no usable time was recorded), after its skip for a version
+  npm already serves; the way on is a run started by hand from the tag. `npm run bot --
+  retry` says so for a publish run.
 
 ### Added
 
